@@ -2,10 +2,11 @@
 
 ## Completion Gate
 
-- After every substantive repository change, run all tests in coverage mode with the dedicated test tool; workspace settings enable `-race`.
-- Never use the terminal tool for this gate.
-- Do not report the work complete unless the tests pass.
+- After every substantive repository change, run all tests with coverage and the race detector.
+- In VS Code: use the dedicated test tool in coverage mode, never the terminal (the terminal sandbox cannot run the tests and prompts for permission every time); workspace settings already enable `-race`.
+- In Claude Code (or any environment without a dedicated test tool): run `go test -race -cover -count=1 ./...` in the shell.
 - Coverage must remain at 100%. Add meaningful tests for every changed behavior; do not weaken or exclude coverage to satisfy the threshold.
+- Do not report the work complete unless the tests pass.
 - Do not create commits unless the user explicitly requests one.
 
 ## Identifiers
