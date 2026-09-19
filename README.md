@@ -4,13 +4,15 @@
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=agilezebra_jwt-middleware&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=agilezebra_jwt-middleware)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=agilezebra_jwt-middleware&metric=coverage)](https://sonarcloud.io/summary/new_code?id=agilezebra_jwt-middleware)
 
-This is a middleware plugin for [Traefik](https://github.com/containous/traefik) with the following features:
+This is a middleware plugin for [Traefik](https://github.com/traefik/traefik) with the following features:
 
 * Validation of JSON Web Tokens in cookies, headers, and/or query string parameters for access control.
 * Dynamic lookup of public keys from the well-known OpenID configuration/jwks of whitelisted issuers.
 * Flexible claim checks, including optional wildcards and Go template interpolation.
 * Configurable HTTP redirects for unauthorized and forbidden calls for interactive requests.
 * gRPC compatibility.
+
+If you find this plugin useful, please consider giving it a star on [GitHub](https://github.com/agilezebra/jwt-middleware).
 
 ## Configuration
 
@@ -74,7 +76,7 @@ Notes:
 
 ### Use
 
-3a. Use the middleware in services via docker compose labels
+3a. Use the middleware in services via docker compose labels:
 
 ```yaml
   labels:
@@ -116,16 +118,16 @@ Name | Description
 `issuers` | A list of trusted issuers to fetch keys (JWKS) from. Keys will be prefetched from these issuers on startup (unless `skipPrefetch` is set). If an inbound request presents a token signed with a key (`kid`) that is not known and its `iss` claim matches one of the `issuers`, the plugin will refresh the keys for that issuer. On each fetch, any keys previously fetched from the issuer that are no longer retrieved will be removed from the issuer's cache. Fetched keys are cached per issuer in stores shared by all middlewares in the traefik process, so a busy dynamic configuration (e.g. a Kubernetes cluster with frequent changes), which rebuilds middlewares on every update, does not cause the keys to be re-fetched: prefetch is skipped for issuers whose keys are already cached. Keys provided in `secrets` (below) are always per-middleware and take precedence over any fetched keys. fnmatch-style wildcards are supported for `issuers` to accommodate some multitenancy scenarios (e.g. `https://*.example.com`). It is not recommended to use wildcard `issuers` unless you understand the implication that any webserver on your domain could be used to spoof a JWK endpoint and you have full confidence in what is running on all servers within the domain in question. Any issuer's entry may alternatively be a map with `issuer` (the issuer URL, matched against the token's `iss` claim) and `jwks`, containing either a hard-coded JWKS endpoint URL or a raw JWKS JSON document. Both forms skip OpenID Connect discovery and use the normal per-issuer shared cache. The first form is required for providers that publish their JWKS at a fixed URL that is different from the issuer URL and do not host an OpenID configuration document (e.g. Firebase App Check). Inline JSON, identified by a leading `{` and validated when the configuration is loaded, is for issuers that distribute their public JWKS out-of-band and have no reachable JWKS URL.
 `secret` | A shared HMAC secret or a fixed public key to use for signature validation. A fixed secret may be used in conjunction with `issuers` to combine static and dynamic keys. This can be useful when transitioning from earlier systems or for machine-to-machine tokens signed with internal keys. Note that if a dynamic key is not matched for a presented token's key, but a static secret is configured, the static secret will be tried as a fallback key. If this secret is not of the correct type for the presented key, an error such as `token signature is invalid: key is of invalid type` will be returned to the caller, which may be confusing.
 `secrets` | A map of kid -> secret. As `secret` above, these may be used in combination with `issuers`. Any secrets provided here will be preloaded into the plugin's cache. Any presented tokens with matching `kid`s will therefore not need to have the key fetched from the issuer. This mechanism is preferred over a single anonymous `secret` when a `kid` is used, as it avoids the fallback invalid type message described above.
-`secretBase64Encoded` | The value(s) in `secret` and/or `secrets` are base64-encoded and should be decoded before use. If this is specified, all values in `secret` and/or `secrets` are decoded; there is no mechanism to specify that only one is encoded.
+`secretBase64Encoded` | The value(s) in `secret` and/or `secrets` are base64-encoded (URL-safe alphabet, with padding) and should be decoded before use. If this is specified, all values in `secret` and/or `secrets` are decoded; there is no mechanism to specify that only one is encoded.
 `skipPrefetch` | Don't prefetch keys from `issuers`. This is useful if all the expected secrets are provided in `secrets`, especially in situations where traefik or its services are frequently restarted, to save from hitting the issuer JWKS endpoint unnecessarily.
 `delayPrefetch` | Delay prefetching keys from `issuers` by the given duration (expressed in `time.ParseDuration` format - e.g. "300ms", "5s"). This is particularly useful if your openid server is behind the very traefik service that is loading the plugin and you need to give it time to be ready for your request. This has no effect if `skipPrefetch` is set.
 `refreshKeysInterval` | Arbitrarily refresh an issuer's keys in the background whenever they have not been fetched for any other reason within the given duration. Refresh runs once per issuer and is shared across all middlewares in the traefik process: if several middlewares configure different intervals for the same issuer, the shortest wins. Refresh for an issuer stops (after a grace period) once no middleware in the current dynamic configuration references it, and resumes if a later configuration references it again.
 `require` | A map of zero or more claims that must all be present and match against one or more values. If no claims are specified in `require`, all tokens that are validly signed by the trusted issuers or secrets will pass. If more than one claim is specified, each is required (i.e. an AND relationship exists for all the specified claims). For each claim, multiple values may be specified and the claim will be valid if any matches (i.e. a default OR relationship exists for required values within a claim). It is possible to specify alternate logic using `$and` and `$or` operators (see Claim Matching examples below). fnmatch-style wildcards are optionally supported for claims in issued JWTs. If you do not wish to support wildcard claims, simply do not put such wildcards into the JWTs that you issue. See below for examples and the variables available with template interpolation.
 `headerMap` | A map in the form of header -> claim. Headers will be added (or overwritten if already present) to the forwarded HTTP request from the claim values in the token. If the claim is not present (and `removeMissingHeaders` is not set - see below) no action for that value is taken (and any provided header will be passed through unchanged). It's essential to set `removeMissingHeaders` if any of these headers are treated in a security related context to prevent headers being spoofed if the token cannot always be relied upon to contain the expected claim.
 `removeMissingHeaders` | When set to `true`, remove any headers provided in the request that are named in the `headerMap` but are not present in the token as claims. This may be an important security consideration for some uses of headers if your JWT provider cannot be relied upon to provide an expected claim in all situations. Default: `false`.
-`cookieName` | Name of the cookie to retrieve the token from if present. Default: `Authorization`. If token retrieval from cookies must be disabled for some reason, set to an empty string. If `forwardAuth` is `false`, the cookie will be removed before forwarding to the backend.
-`headerName` | Name of the Header to retrieve the token from if present. Default: `Authorization`. If token retrieval from headers must be disabled for some reason, set to an empty string. Tokens are supported either with or without a `Bearer` prefix. If `forwardAuth` is `false`, the header will be removed before forwarding to the backend.
-`parameterName` | Name of the query string parameter to retrieve the token from if present. Default: disabled. If `forwardAuth` is `false`, the query string parameter will be removed before forwarding to the backend.
+`cookieName` | Name of the cookie to retrieve the token from if present. Default: `Authorization`. If token retrieval from cookies must be disabled for some reason, set to an empty string. If `forwardToken` is `false`, the cookie will be removed before forwarding to the backend.
+`headerName` | Name of the Header to retrieve the token from if present. Default: `Authorization`. If token retrieval from headers must be disabled for some reason, set to an empty string. Tokens are supported either with or without a `Bearer` prefix. If `forwardToken` is `false`, the header will be removed before forwarding to the backend.
+`parameterName` | Name of the query string parameter to retrieve the token from if present. Default: disabled. If `forwardToken` is `false`, the query string parameter will be removed before forwarding to the backend.
 `redirectUnauthorized` | URL to redirect Unauthorized (401) claims to instead of returning a 401 status code. This is intended for interactive requests where the user should be redirected to login and then returned to the page that access was attempted from. Go template interpolation may be used to construct a `return_to`, or similar, parameter for the redirection. See examples and template variables below.
 `redirectForbidden` | URL to redirect Forbidden (403) claims to instead of returning a 403 status code. As above, this is intended for interactive requests and the same template interpolation applies. This is most useful to redirect a user to explain that they do not have access to the resource, even though they are authenticated. Such pages may, for example, offer explanations of how access may be obtained or may offer to allow the user to try using a different identity. If `redirectUnauthorized` is given but not `redirectForbidden` the URL for `redirectUnauthorized` will be used, rather than returning an HTTP status to an interactive session.
 `freshness` | Integer value in seconds to consider a token as "fresh" based on its `iat` claim, if present. If a token is not within this freshness window, the plugin allows that a user may have recently had new permissions and thus new claims granted since last logging in, and will issue a 401 in place of a 403 (as well as redirecting interactive sessions as if Unauthorized). Once a user has logged in again, their token will be within the freshness window and a definitive 403 can be returned or not on subsequent attempts. Default 3600 = 1 hour. Set freshness = 0 to disable.
@@ -134,6 +136,7 @@ Name | Description
 `unauthenticatedMethods` | A list of HTTP methods that should be allowed to pass without requiring authentication. Default: empty, meaning no methods are exempt. If specified, any requests with a method in this list will not require a valid token. Methods are matched case-insensitively. **Security note:** requests using one of these methods bypass authentication entirely (no token is validated and no claims are read) so any headers named in `headerMap` are neither populated nor removed and are forwarded to the backend exactly as the client supplied them (`removeMissingHeaders` has no effect here, as there are no claims to compare against). By their very nature these requests carry no verified identity, so the backend must not rely on any `headerMap` header (or any other client-supplied header) for such methods.
 `insecureSkipVerify` | A list of issuers' domains for which TLS certificates should not be verified (i.e. use `InsecureSkipVerify: true`). Only the hostname/domain should be specified (i.e. no scheme or trailing slash). Applies to both the openid-configuration and jwks calls.
 `rootCAs` | One or more additional root certificate authorities, each expressed either inline in PEM format, or as a path to a file, to be combined with the system cert pool when verifying server certificates.
+`logUnauthorized` | Log level (`DEBUG`, `INFO`, `WARN` or `ERROR`, case-insensitive) at which to log the details of each claim requirement that a token fails to satisfy (i.e. the required and presented values). Default: unset, meaning no such logging. Useful when diagnosing 403 responses.
 `validMethods` | A list of signing algorithms that the plugin will accept. Default: `["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "HS256", "HS384", "HS512", "EdDSA"]`. This option can be used to explicitly disable undesirable algorithms, such as removing all HMAC algorithms (`HS256`, `HS384`, `HS512`) when only asymmetric signatures should be accepted from trusted issuers. See [Algorithm Confusion Protection](#algorithm-confusion-protection) below for security considerations.
 
 ### Template Interpolation
@@ -239,7 +242,7 @@ Note that, similar to MongoDB, the `$and` and `$or` operators are a single-value
 
 ```json
 {
-  "role": ["hr", "power"],
+  "role": ["hr", "power"]
 }
 ```
 
@@ -257,13 +260,13 @@ Note that mixing yaml array styles here is arbitrary and both are used to enhanc
 
 ```json
 {
-  "role": ["hr", "power"],
+  "role": ["hr", "power"]
 }
 ```
 
 ```json
 {
-  "role": ["admin"],
+  "role": ["admin"]
 }
 ```
 
@@ -445,7 +448,7 @@ http:
 
 This plugin is designed to be simple and focused on a single responsibility: validating JWT tokens.
 
-It upholds the original philosophy of JWTs: that a user's privileges can be encoded directly in the token and cryptographically signed by the issuer, allowing for stateless validation. There is therefore a deliberate design decision not to support the lookup of permissions from external databases or policy engines. The advantages of this approach are that it adds no latency to the critical path of every request and requires no external dependency at runtime. The trade-off is that if a user's privileges change, a new token must be issued to reflect this (i.e. the user must log in again).
+It upholds the self-contained design of JWTs: that a user's privileges can be encoded directly in the token and cryptographically signed by the issuer, so validation is local and requires no lookup. There is therefore a deliberate design decision not to support the lookup of permissions from external databases or policy engines. The advantages of this approach are that it adds no latency to the critical path of every request and requires no external dependency at runtime. The trade-off is that if a user's privileges change, a new token must be issued to reflect this (i.e. the user must log in again — see `freshness`, which makes this largely automatic for interactive sessions).
 
 Nothing prevents downstream backends from performing more dynamic or granular access control lookups (e.g. against an ACL database) once a request has been authenticated by this middleware. However, that is intentionally out of scope here. If you require a JWT middleware with integration to a policy engine (such as Open Policy Agent), alternatives exist: for example [traefik-jwt-plugin](https://github.com/traefik-plugins/traefik-jwt-plugin).
 
@@ -457,8 +460,6 @@ If contributing:
 
 * Please ensure tests are added/updated and coverage remains at 100%.
 * Please respect the existing code style, especially that all identifiers are descriptive and unabbreviated (sorry Rob P).
-
-If you find this plugin useful, please consider giving it a star on [GitHub](https://github.com/agilezebra/jwt-middleware).
 
 ## Acknowledgements
 
