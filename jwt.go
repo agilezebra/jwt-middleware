@@ -600,7 +600,7 @@ func NewDefaultClient(pems []string, useSystemCertPool bool) *http.Client {
 func NewClients(insecureSkipVerify []string) map[string]*http.Client {
 	// Create a single client with InsecureSkipVerify set
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // NOSONAR - intentional, opt-in per issuer via config (see README)
 	}
 	client := &http.Client{Transport: transport}
 
