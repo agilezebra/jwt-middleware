@@ -699,8 +699,8 @@ func (plugin *JWTPlugin) extractToken(request *http.Request) string {
 
 // extractTokenFromCookie extracts the token from the cookie. If the token is found, it is removed from the cookies unless forwardToken is true.
 func (plugin *JWTPlugin) extractTokenFromCookie(request *http.Request) string {
-	cookie, error := request.Cookie(plugin.cookieName)
-	if error != nil {
+	cookie, err := request.Cookie(plugin.cookieName)
+	if err != nil {
 		return ""
 	}
 	if !plugin.forwardToken {
