@@ -1969,6 +1969,9 @@ func createConfig(text string) (*Config, error) {
 	return result, nil
 }
 
+// newPlugin creates the plugin under test; _yaegi replaces it to run the plugin interpreted by yaegi.
+var newPlugin = New
+
 func setup(test *Test) (http.Handler, *http.Request, *httptest.Server, error) {
 	// Set up test record
 	if test.ClaimsMap == nil {
@@ -2132,7 +2135,7 @@ func setup(test *Test) (http.Handler, *http.Request, *httptest.Server, error) {
 
 	// Create the plugin
 	next := http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) { test.Allowed = true })
-	plugin, err := New(context, next, config, "test-jwt-middleware")
+	plugin, err := newPlugin(context, next, config, "test-jwt-middleware")
 	if err != nil {
 		if err.Error() == test.ExpectPluginError {
 			return nil, nil, nil, nil
