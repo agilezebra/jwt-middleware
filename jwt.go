@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/agilezebra/jwt-middleware/logger"
 	"github.com/danwakefield/fnmatch"
@@ -458,15 +459,57 @@ func (plugin *JWTPlugin) store(issuer string) *Store {
 
 // isValidIssuer returns true if the issuer is allowed by the Issers configuration.
 func (plugin *JWTPlugin) isValidIssuer(issuer string) bool {
+	plain := isPlainURL(issuer)
 	for _, allowed := range plugin.issuers {
-		// FNM_PATHNAME keeps '*' from crossing '/', so a wildcard issuer cannot be
-		// spoofed by a foreign host embedding the trusted string in its URL path
+		// An issuer configured verbatim is trusted as written: only pattern matching can be spoofed,
+		// so issuers that are not plain URLs (e.g. a service account email) remain usable.
+		if allowed == issuer {
+			return true
+		}
+		// Patterns are matched as text. FNM_PATHNAME keeps wildcards from crossing '/', so a wildcard
+		// issuer cannot be spoofed by a foreign host embedding the trusted string in its URL path
 		// (e.g. https://evil.com/x.example.com/realms/y).
-		if fnmatch.Match(allowed, issuer, fnmatch.FNM_PATHNAME) {
+		if plain && fnmatch.Match(allowed, issuer, fnmatch.FNM_PATHNAME) {
 			return true
 		}
 	}
 	return false
+}
+
+// isPlainURL returns true if the issuer is safe to match against configured issuer patterns and to
+// build a discovery URL from: no query, fragment, userinfo, backslash, whitespace or control
+// characters, any of which can make the host that is fetched differ from the host that a
+// wildcard appears to match (e.g. https://attacker.com?.example.com/), and a hostname without
+// a ':' (outside an IPv6 literal) or an IPv6 zone. With that, the only ':' in the issuer's host and port is the
+// port separator, so a wildcard cannot span a ':' to make the hostname differ from the one that
+// the pattern appears to trust (e.g. https://evil.com:8443.example.com:8443/ against
+// https://*.example.com:8443/).
+// Issuers without "://" are subject only to the character check: Go's HTTP client cannot
+// fetch from them (no scheme, or no host), so they cannot redirect discovery to another host,
+// and they need not parse as a URL (e.g. 1abc:def).
+func isPlainURL(issuer string) bool {
+	if strings.IndexFunc(issuer, isUnsafe) >= 0 {
+		return false
+	}
+	if !strings.Contains(issuer, "://") {
+		return true
+	}
+	parsed, err := url.Parse(issuer)
+	if err != nil {
+		return false
+	}
+	// Hostname strips only the last port, so anything but an IPv6 literal that still holds a ':' is not a hostname.
+	// An IPv6 zone (after '%') is free text, so it could hold the text that a wildcard matches.
+	name := parsed.Hostname()
+	if strings.Contains(name, "%") || strings.Contains(name, ":") && !strings.HasPrefix(parsed.Host, "[") {
+		return false
+	}
+	return parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" && parsed.RawFragment == "" && parsed.User == nil
+}
+
+// isUnsafe returns true if the character may not appear in an issuer.
+func isUnsafe(character rune) bool {
+	return strings.ContainsRune("?#@\\", character) || unicode.IsSpace(character) || unicode.IsControl(character)
 }
 
 // hostname returns the hostname for the given URL.
