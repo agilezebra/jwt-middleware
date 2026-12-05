@@ -2970,3 +2970,63 @@ func TestIsValidIssuerPlainURL(tester *testing.T) {
 		}
 	}
 }
+
+func TestFingerprint(tester *testing.T) {
+	base := fingerprint([]string{"a.example.com", "b.example.com"}, []string{"pem-one", "pem-two"})
+	if len(base) != 64 {
+		tester.Fatalf("expected a hex SHA-256 digest, got %q", base)
+	}
+	tests := []struct {
+		Name               string
+		InsecureSkipVerify []string
+		RootCAs            []string
+		Equal              bool
+	}{
+		{Name: "identical", InsecureSkipVerify: []string{"a.example.com", "b.example.com"}, RootCAs: []string{"pem-one", "pem-two"}, Equal: true},
+		{Name: "reordered", InsecureSkipVerify: []string{"b.example.com", "a.example.com"}, RootCAs: []string{"pem-two", "pem-one"}, Equal: true},
+		{Name: "changed insecureSkipVerify", InsecureSkipVerify: []string{"a.example.com"}, RootCAs: []string{"pem-one", "pem-two"}, Equal: false},
+		{Name: "changed rootCAs", InsecureSkipVerify: []string{"a.example.com", "b.example.com"}, RootCAs: []string{"pem-one"}, Equal: false},
+		{Name: "entry moved between lists", InsecureSkipVerify: []string{"a.example.com"}, RootCAs: []string{"b.example.com", "pem-one", "pem-two"}, Equal: false},
+		{Name: "entries joined", InsecureSkipVerify: []string{"a.example.comb.example.com"}, RootCAs: []string{"pem-one", "pem-two"}, Equal: false},
+		{Name: "empty", Equal: false},
+	}
+	for _, test := range tests {
+		tester.Run(test.Name, func(tester *testing.T) {
+			if result := fingerprint(test.InsecureSkipVerify, test.RootCAs); (result == base) != test.Equal {
+				tester.Errorf("expected equal=%v, got %q vs %q", test.Equal, result, base)
+			}
+		})
+	}
+
+	// Sorting must not reorder the caller's configuration
+	hosts := []string{"b.example.com", "a.example.com"}
+	fingerprint(hosts, nil)
+	if hosts[0] != "b.example.com" {
+		tester.Errorf("fingerprint modified its input: %v", hosts)
+	}
+}
+
+func TestPluginFingerprintUsesRootCAContent(tester *testing.T) {
+	content := "-----BEGIN CERTIFICATE-----\nfingerprint\n-----END CERTIFICATE-----\n"
+	path := tester.TempDir() + "/root.pem"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		tester.Fatal(err)
+	}
+	build := func(rootCA string) *JWTPlugin {
+		config := CreateConfig()
+		config.SkipPrefetch = true
+		config.InsecureSkipVerify = []string{"insecure.example.com"}
+		config.RootCAs = []string{rootCA}
+		handler, err := New(context.Background(), nil, config, "fingerprint")
+		if err != nil {
+			tester.Fatal(err)
+		}
+		return handler.(*JWTPlugin)
+	}
+	fromPath := build(path)
+	fromContent := build(content)
+	expected := fingerprint([]string{"insecure.example.com"}, []string{content})
+	if fromPath.fingerprint != expected || fromContent.fingerprint != expected {
+		tester.Errorf("expected %q for both, got %q (path) and %q (content)", expected, fromPath.fingerprint, fromContent.fingerprint)
+	}
+}

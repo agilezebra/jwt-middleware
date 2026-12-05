@@ -3,9 +3,11 @@ package jwt_middleware
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -14,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -63,6 +66,7 @@ type JWTPlugin struct {
 	issuerJWKS             map[string]string       // A map of issuer URLs to hard-coded JWKS endpoints or data (for non-standard issuers)
 	clients                map[string]*http.Client // A map of clients for specific issuers that skip certificate verification
 	defaultClient          *http.Client            // A default client for fetching keys with certificate verification, optionally with custom root CAs
+	fingerprint            string                  // A digest of the TLS configuration (insecureSkipVerify and rootCAs) used to fetch keys
 	refreshKeysInterval    time.Duration           // The background refresh cadence this middleware requests for its issuers' shared stores
 	require                Requirement             // A map of requirements for each claim (which we treat simply as a Requirement to be validated)
 	keys                   map[string]any          // A map of key IDs to fixed public keys or shared HMAC secrets from the configuration
@@ -176,6 +180,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		issuerJWKS:             issuerJWKS,
 		clients:                NewClients(config.InsecureSkipVerify),
 		defaultClient:          NewDefaultClient(config.RootCAs, true),
+		fingerprint:            fingerprint(config.InsecureSkipVerify, config.RootCAs),
 		require:                NewRequirement(config.Require, "$and"),
 		keys:                   make(map[string]any, len(config.Secrets)),
 		optional:               config.Optional,
@@ -205,29 +210,33 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		plugin.keys[kid] = key
 	}
 
-	// Register the known issuers' stores and refresh cadence with the keystore,
-	// either directly or via the prefetch routine.
+	// Register the known issuers' stores with the keystore and record the rebuild. The refresh
+	// cadence is scheduled either directly or via the prefetch routine.
 	plugin.refreshKeysInterval, err = parseDuration(config.RefreshKeysInterval)
 	if err != nil {
 		return nil, fmt.Errorf("invalid refreshKeysInterval: %v", err)
 	}
+	var delayPrefetch time.Duration
+	if !config.SkipPrefetch {
+		delayPrefetch, err = parseDuration(config.DelayPrefetch)
+		if err != nil {
+			return nil, fmt.Errorf("invalid delayPrefetch: %v", err)
+		}
+	}
+	// Record the rebuild before registering, so stale stores are discarded,
+	// and before prefetching, which may be delayed
+	keystore.rebuilt()
 	for _, issuer := range plugin.issuers {
 		if strings.Contains(issuer, "*") {
 			continue
 		}
-		store := keystore.configure(issuer, plugin.issuerJWKS[issuer], plugin.clients, plugin.defaultClient)
+		store := plugin.store(issuer)
 		if config.SkipPrefetch {
 			store.schedule(plugin.refreshKeysInterval)
 		}
 	}
-	if config.SkipPrefetch {
-		keystore.rebuilt()
-	} else {
+	if !config.SkipPrefetch {
 		// There is a prefetch, so it will schedule the refreshes after it completes the prefetch
-		delayPrefetch, err := parseDuration(config.DelayPrefetch)
-		if err != nil {
-			return nil, fmt.Errorf("invalid delayPrefetch: %v", err)
-		}
 		go plugin.prefetch(delayPrefetch)
 	}
 
@@ -435,7 +444,7 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 			}
 
 			// Tokens without a matching iss claim can still match keys already fetched from any trusted issuer (e.g. by prefetch)
-			key = keystore.key(kidString, plugin.isValidIssuer)
+			key = keystore.key(kidString, plugin.fingerprint, plugin.source)
 			if key != nil {
 				return key, nil
 			}
@@ -450,11 +459,19 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 	return plugin.secret, nil
 }
 
-// store returns the shared key store for the given issuer, binding in the plugin's fetch
-// configuration for the case where the issuer is not yet registered in the keystore.
+// store returns the shared key store for the given issuer and the plugin's fetch configuration
+// (its JWKS source for the issuer and its TLS configuration), creating it if no plugin with the
+// same configuration has yet done so.
 // Every call registers the plugin with the store, keeping its background refresh alive.
 func (plugin *JWTPlugin) store(issuer string) *Store {
-	return keystore.store(issuer, plugin.issuerJWKS[issuer], plugin.clients, plugin.defaultClient)
+	identity := Identity{issuer: issuer, source: plugin.issuerJWKS[issuer], fingerprint: plugin.fingerprint}
+	return keystore.store(identity, plugin.clients, plugin.defaultClient)
+}
+
+// source returns the plugin's configured JWKS source for the issuer (empty for discovery) and
+// whether the plugin trusts the issuer at all.
+func (plugin *JWTPlugin) source(issuer string) (string, bool) {
+	return plugin.issuerJWKS[issuer], plugin.isValidIssuer(issuer)
 }
 
 // isValidIssuer returns true if the issuer is allowed by the Issers configuration.
@@ -542,7 +559,6 @@ func (plugin *JWTPlugin) prefetch(delayPrefetch time.Duration) {
 		}
 		store.schedule(plugin.refreshKeysInterval)
 	}
-	keystore.rebuilt()
 }
 
 // isInlineJWKS returns true if the given string is a JWKS document
@@ -622,6 +638,22 @@ func pemContent(value string) (string, error) {
 		return "", err
 	}
 	return string(content), nil
+}
+
+// fingerprint returns a hex SHA-256 digest identifying the TLS configuration used to fetch keys.
+// Both lists are sorted so that order doesn't matter, and JSON encoding keeps entry and list boundaries unambiguous.
+func fingerprint(insecureSkipVerify []string, rootCAs []string) string {
+	lists := [][]string{sorted(insecureSkipVerify), sorted(rootCAs)}
+	encoded, _ := json.Marshal(lists) // Marshalling string slices cannot fail
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+// sorted returns a sorted copy of values, leaving the original unchanged.
+func sorted(values []string) []string {
+	copied := append([]string{}, values...)
+	sort.Strings(copied)
+	return copied
 }
 
 // NewDefaultClient returns an http.Client with the given root CAs, or a default client if no root CAs are provided.
