@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/agilezebra/jwt-middleware/logger"
 	"github.com/danwakefield/fnmatch"
@@ -458,15 +459,71 @@ func (plugin *JWTPlugin) store(issuer string) *Store {
 
 // isValidIssuer returns true if the issuer is allowed by the Issers configuration.
 func (plugin *JWTPlugin) isValidIssuer(issuer string) bool {
+	parsed, plain := parsePlainURL(issuer)
 	for _, allowed := range plugin.issuers {
+		// An issuer configured verbatim is trusted as written: only pattern matching can be spoofed,
+		// so issuers that are not plain URLs (e.g. a service account email) remain usable.
+		if allowed == issuer {
+			return true
+		}
 		// FNM_PATHNAME keeps '*' from crossing '/', so a wildcard issuer cannot be
 		// spoofed by a foreign host embedding the trusted string in its URL path
 		// (e.g. https://evil.com/x.example.com/realms/y).
-		if fnmatch.Match(allowed, issuer, fnmatch.FNM_PATHNAME) {
+		if plain && fnmatch.Match(allowed, issuer, fnmatch.FNM_PATHNAME) && matchesHostname(allowed, parsed) {
 			return true
 		}
 	}
 	return false
+}
+
+// matchesHostname returns true if the hostname of the issuer, as a URL parser sees it, matches the
+// hostname of the wildcard pattern. The whole-string match alone lets '*' span a ':', so the host
+// that would be fetched from can differ from the host the pattern appears to trust
+// (e.g. https://evil.com:8443.example.com:8443/ against https://*.example.com:8443/).
+// Patterns without a '*' are left to the whole-string match, as are issuers that are not URLs (nil),
+// which cannot be fetched from. Patterns that do not parse as a URL (e.g. a wildcard port) have no
+// hostname to compare, so only the issuer itself is checked.
+func matchesHostname(pattern string, issuer *url.URL) bool {
+	if issuer == nil || !strings.Contains(pattern, "*") {
+		return true
+	}
+	// Hostname strips only the last port, so anything but an IPv6 literal that still holds a ':' is not a hostname
+	name := issuer.Hostname()
+	if strings.Contains(name, ":") && !strings.HasPrefix(issuer.Host, "[") {
+		return false
+	}
+	allowed, err := url.Parse(pattern)
+	if err != nil {
+		return true
+	}
+	return fnmatch.Match(allowed.Hostname(), name, 0)
+}
+
+// parsePlainURL returns true if the issuer is safe to match against configured issuer patterns and to
+// build a discovery URL from: no query, fragment, userinfo, backslash, whitespace or control
+// characters, any of which can make the host that is fetched differ from the host that a
+// wildcard appears to match (e.g. https://attacker.com?.example.com/). It also returns the
+// parsed URL, for the hostname check.
+// Issuers without "://" are subject only to the character check and return no URL: Go's HTTP
+// client cannot fetch from them (no scheme, or no host), so they cannot redirect discovery to
+// another host, and they need not parse as a URL (e.g. 1abc:def).
+func parsePlainURL(issuer string) (*url.URL, bool) {
+	if strings.IndexFunc(issuer, isUnsafe) >= 0 {
+		return nil, false
+	}
+	if !strings.Contains(issuer, "://") {
+		return nil, true
+	}
+	parsed, err := url.Parse(issuer)
+	if err != nil {
+		return nil, false
+	}
+	return parsed, parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" && parsed.RawFragment == "" && parsed.User == nil
+}
+
+// isUnsafe returns true if the character may not appear in an issuer.
+func isUnsafe(character rune) bool {
+	return strings.ContainsRune("?#@\\", character) || unicode.IsSpace(character) || unicode.IsControl(character)
 }
 
 // hostname returns the hostname for the given URL.
