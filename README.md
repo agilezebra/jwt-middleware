@@ -456,10 +456,7 @@ Nothing prevents downstream backends from performing more dynamic or granular ac
 
 If you require some different behaviour, please do raise an issue in the first instance and we'll try to accommodate it promptly.
 
-If contributing:
-
-* Please ensure tests are added/updated and coverage remains at 100%.
-* Please respect the existing code style, especially that all identifiers are descriptive and unabbreviated (sorry Rob P).
+If contributing, please see [CONTRIBUTING.md](CONTRIBUTING.md) for how to run the tests, including under Traefik's yaegi interpreter, and for the code style.
 
 ## Acknowledgements
 
