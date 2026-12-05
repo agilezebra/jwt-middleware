@@ -80,6 +80,7 @@ const (
 	inlineJWKS         = "inlineJWKS"
 	noIssuerKey        = "noIssuerKey"
 	algorithmConfusion = "algorithmConfusion"
+	spoofIssuer        = "spoofIssuer"
 	yes                = "yes"
 	invalid            = "invalid/dummy"
 )
@@ -1148,6 +1149,53 @@ func TestServeHTTP(tester *testing.T) {
 			Actions:    map[string]string{noAddIsser: yes},
 		},
 		{
+			// The test server plays the attacker's host: the '?' turns the trusted suffix into a
+			// query string, so discovery for the "matching" issuer resolves to the attacker.
+			Name:         "wildcard isser spoofed by query",
+			Expect:       http.StatusUnauthorized,
+			ExpectCounts: map[string]int{jwksCalls: 0},
+			Config: `
+				issuers:
+				    - "http://*.example.com"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodES256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, spoofIssuer: "?.example.com"},
+		},
+		{
+			// As above, with the trusted suffix hidden in a fragment.
+			Name:         "wildcard isser spoofed by fragment",
+			Expect:       http.StatusUnauthorized,
+			ExpectCounts: map[string]int{jwksCalls: 0},
+			Config: `
+				issuers:
+				    - "http://*.example.com"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodES256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, spoofIssuer: "#.example.com"},
+		},
+		{
+			// A wildcard port leaves the pattern unparseable, so there is no hostname comparison
+			// and the structural check on the iss is the only defence.
+			Name:         "wildcard isser with wildcard port spoofed by query",
+			Expect:       http.StatusUnauthorized,
+			ExpectCounts: map[string]int{jwksCalls: 0},
+			Config: `
+				issuers:
+				    - "http://127.0.0.1:*/.example.com"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodES256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, spoofIssuer: "?/.example.com"},
+		},
+		{
 			Name:         "key rotation",
 			Expect:       http.StatusOK,
 			ExpectCounts: map[string]int{jwksCalls: 2},
@@ -2072,7 +2120,7 @@ func setup(test *Test) (http.Handler, *http.Request, *httptest.Server, error) {
 		mux.HandleFunc(jwksPath, jwksHandler)
 	}
 	mux.HandleFunc("/.well-known/jwks.json", jwksHandler)
-	mux.HandleFunc("/.well-known/openid-configuration", func(response http.ResponseWriter, request *http.Request) {
+	configHandler := func(response http.ResponseWriter, request *http.Request) {
 		if _, present := test.Actions[configBadBody]; present {
 			response.Header().Add("Content-Length", "1")
 			return
@@ -2101,9 +2149,16 @@ func setup(test *Test) (http.Handler, *http.Request, *httptest.Server, error) {
 			panic(err)
 		}
 		fmt.Fprintln(response, string(payload)) //nolint:errcheck
-	})
+	}
+	mux.HandleFunc("/.well-known/openid-configuration", configHandler)
 	server := httptest.NewServer(mux)
 	test.URL = server.URL
+	if suffix, present := test.Actions[spoofIssuer]; present {
+		// A discovery URL built from a spoofed issuer loses its path to the query or fragment,
+		// so the attacker serves the OpenID configuration from the root
+		mux.HandleFunc("/", configHandler)
+		test.ClaimsMap["iss"] = server.URL + suffix
+	}
 
 	if _, present := test.Actions[noAddIsser]; !present {
 		config.Issuers = append(config.Issuers, server.URL)
@@ -2702,10 +2757,214 @@ func TestIsValidIssuerWildcard(tester *testing.T) {
 		// '*' must not cross '/': foreign host embedding the trusted string in its path.
 		"https://evil.com/x.example.com/path/y": false,
 		"https://tenant1.example.com/path/a/b":  false,
+		// A port, real or apparent, is not covered by a pattern without one.
+		"https://evil.com:443.example.com/path/foo":          false,
+		"https://tenant1.example.com:8443/path/foo":          false,
+		"https://tenant1.example.com:8443.evil.com/path/foo": false,
 	}
 
 	for iss, want := range cases {
 		got := plugin.isValidIssuer(canonicalizeDomain(iss))
+		if got != want {
+			tester.Errorf("isValidIssuer(%q) = %v, want %v", iss, got, want)
+		}
+	}
+}
+
+// TestIsValidIssuerHostname verifies that a wildcard pattern must also match the hostname of the
+// issuer as a URL parser sees it, so that '*' spanning a ':' cannot make the host that discovery
+// would fetch from differ from the host the pattern appears to trust.
+func TestIsValidIssuerHostname(tester *testing.T) {
+	tests := []struct {
+		name     string
+		patterns []any
+		cases    map[string]bool // iss claim -> expected validity
+	}{
+		{
+			name:     "pattern without port",
+			patterns: []any{"https://*.example.com"},
+			cases: map[string]bool{
+				"https://tenant.example.com/":        true,
+				"https://tenant.example.com:8443/":   false,
+				"https://evil.com:443.example.com/":  false,
+				"https://evil.com:443/.example.com/": false,
+			},
+		},
+		{
+			name:     "pattern with port",
+			patterns: []any{"https://*.example.com:8443"},
+			cases: map[string]bool{
+				"https://tenant.example.com:8443/": true,
+				"https://tenant.example.com/":      false,
+				"https://tenant.example.com:443/":  false,
+				// The whole string matches, with '*' spanning the first port, but the hostname is evil.com.
+				"https://evil.com:8443.example.com:8443/": false,
+			},
+		},
+		{
+			name:     "wildcard spanning host and port",
+			patterns: []any{"https://tenant.example.*"},
+			cases: map[string]bool{
+				"https://tenant.example.com/":      true,
+				"https://tenant.example.com:8443/": true,
+			},
+		},
+		{
+			name:     "wildcard port",
+			patterns: []any{"https://tenant.example.com:*"},
+			cases: map[string]bool{
+				"https://tenant.example.com:8443/": true,
+				"https://tenant.example.com/":      false,
+				"https://other.example.com:8443/":  false,
+			},
+		},
+		{
+			name:     "wildcard port still requires a real hostname",
+			patterns: []any{"https://*.example.com:*", "http*://*.example.com:8443"},
+			cases: map[string]bool{
+				"https://tenant.example.com:8443/": true,
+				"http://tenant.example.com:8443/":  true,
+				// The whole string matches, with '*' spanning the first port.
+				"https://evil.com:1.example.com:8443/":   false,
+				"http://evil.com:8443.example.com:8443/": false,
+				// Matches as a string, but does not parse.
+				"https://%zz.example.com:8443/": false,
+			},
+		},
+		{
+			name:     "exact pattern",
+			patterns: []any{"https://tenant.example.com:8443"},
+			cases: map[string]bool{
+				"https://tenant.example.com:8443/": true,
+				"https://tenant.example.com/":      false,
+			},
+		},
+		{
+			name:     "pattern that is not a URL",
+			patterns: []any{"*.other.org*", "*.other.org/*/"},
+			cases: map[string]bool{
+				// The issuer is not a URL, so only the whole-string match decides.
+				"tenant.other.org/":      true,
+				"tenant.other.org:8443/": true,
+				"tenant.other.org/one/":  true,
+				// Does not parse as a URL, but is not a URL, so it is not parsed.
+				"tenant.other.org/%zz/": true,
+			},
+		},
+		{
+			name:     "single-character wildcard in the hostname",
+			patterns: []any{"https://tenant?.example.com/realms/*", "https://a?8443.example.com:8443"},
+			cases: map[string]bool{
+				"https://tenant1.example.com/realms/one/":  true,
+				"https://tenant12.example.com/realms/one/": false,
+				// The whole string matches, with '?' matching the first ':', but the hostname is a.
+				"https://a:8443.example.com:8443/": false,
+			},
+		},
+		{
+			name:     "IPv6 literal",
+			patterns: []any{"http://*:8080"},
+			cases: map[string]bool{
+				// The ':' inside the brackets is part of the hostname.
+				"http://[fe80::1]:8080/": true,
+				// A zone is free text, so a zone-scoped host never matches a wildcard.
+				"http://[fe80::1%25eth0]:8080/": false,
+				"http://[fe80::1]/":             false,
+				"http://evil.com:1:8080/":       false,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		tester.Run(test.name, func(tester *testing.T) {
+			issuers, _, err := parseIssuers(test.patterns)
+			if err != nil {
+				tester.Fatalf("parseIssuers: %v", err)
+			}
+			plugin := &JWTPlugin{issuers: issuers}
+			for issuer, expected := range test.cases {
+				if actual := plugin.isValidIssuer(issuer); actual != expected {
+					tester.Errorf("isValidIssuer(%q) = %v, want %v", issuer, actual, expected)
+				}
+			}
+		})
+	}
+}
+
+// TestIsValidIssuerPlainURL verifies that an issuer which is not a plain scheme://host[:port][/path]
+// URL is rejected before any pattern matching, so that the host a wildcard appears to match
+// cannot differ from the host that discovery would fetch from.
+func TestIsValidIssuerPlainURL(tester *testing.T) {
+	raw := []any{
+		"https://*.example.com/",          // multitenancy wildcard
+		"https://*.example.com/realms/*/", // multitenancy wildcard with path
+		"auth.example.com",                // exact issuer that is not a URL
+		"*.other.org",                     // wildcard issuer that is not a URL
+		"https://login.example.com/%z?",   // single-character wildcard, which has no hostname check
+		"1abc:de?",                        // as above, for an issuer that is not a URL
+		"2abc:*",                          // multi-character wildcard issuer that is not a URL
+		// Exact issuers are trusted as written, whatever they contain.
+		"service@project.example.com",
+		"my issuer",
+		"https://login.example.com/?tenant=one",
+		"http://[fe80::1%25eth0]:8080",
+	}
+	issuers, _, err := parseIssuers(raw)
+	if err != nil {
+		tester.Fatalf("parseIssuers: %v", err)
+	}
+	plugin := &JWTPlugin{issuers: issuers}
+
+	// iss claim -> expected validity
+	cases := map[string]bool{
+		"https://tenant.example.com/":            true,
+		"https://tenant.example.com/realms/one/": true,
+		"auth.example.com/":                      true,
+		"tenant.other.org/":                      true,
+		// Not a URL, so not parsed: url.Parse rejects a colon in the first path segment.
+		"1abc:def/": true,
+		// Not a URL either, so a '*' match is not subject to the hostname check, which would parse it.
+		"2abc:def/":            true,
+		"tenant%zz.other.org/": true,
+		// Exact matches of configured issuers that are not plain URLs.
+		"service@project.example.com/":           true,
+		"my issuer/":                             true,
+		"https://login.example.com/?tenant=one/": true,
+		"http://[fe80::1%25eth0]:8080/":          true,
+		// Near misses of those exact issuers get no such exemption.
+		"other@project.example.com/":             false,
+		"https://login.example.com/?tenant=two/": false,
+		// The trusted suffix hidden in a query, fragment or path behind userinfo.
+		"https://attacker.com?.example.com/":      false,
+		"https://attacker.com#.example.com/":      false,
+		"https://user@attacker.com/.example.com/": false,
+		"https://attacker.com\\.example.com/":     false,
+		"https://attacker.com@.example.com/":      false,
+		// A query on an otherwise trusted host.
+		"https://a.example.com/?x=1": false,
+		"https://a.example.com/?":    false,
+		// Unparseable URL.
+		"https://%zz.example.com/":       false,
+		"https://login.example.com/%zz/": false,
+		// Whitespace and control characters.
+		"https://attacker.com .example.com/":      false,
+		"https://attacker.com\t.example.com/":     false,
+		"https://attacker.com\r\n.example.com/":   false,
+		"https://attacker.com\x00.example.com/":   false,
+		"https://attacker.com\x7f.example.com/":   false,
+		"https://attacker.com\u0080.example.com/": false,
+		"https://attacker.com\u00a0.example.com/": false,
+		"https://attacker.com\u2028.example.com/": false,
+		// The same characters are forbidden in issuers that are not URLs.
+		"attacker.com?.other.org/":  false,
+		"attacker.com#.other.org/":  false,
+		"attacker.com@.other.org/":  false,
+		"attacker.com\\.other.org/": false,
+		"attacker.com .other.org/":  false,
+	}
+
+	for iss, want := range cases {
+		got := plugin.isValidIssuer(iss)
 		if got != want {
 			tester.Errorf("isValidIssuer(%q) = %v, want %v", iss, got, want)
 		}
