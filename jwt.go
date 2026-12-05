@@ -121,7 +121,12 @@ func setupKey(raw string, base64Encoded bool) (any, error) {
 		// If it's only marked "BEGIN PUBLIC KEY" and we failed, we fall through to try the RSA key
 	}
 	if strings.HasPrefix(raw, "-----BEGIN RSA PUBLIC KEY") || strings.HasPrefix(raw, "-----BEGIN PUBLIC KEY") {
-		return jwt.ParseRSAPublicKeyFromPEM([]byte(raw))
+		// yaegi drops the error if the call's results are returned directly, as they convert to (any, error)
+		public, err := jwt.ParseRSAPublicKeyFromPEM([]byte(raw))
+		if err != nil {
+			return nil, err
+		}
+		return public, nil
 	}
 
 	// Otherwise, we assume it's a shared HMAC secret
@@ -355,7 +360,10 @@ func (plugin *JWTPlugin) mapClaimsToHeaders(claims jwt.MapClaims, request *http.
 		if ok {
 			request.Header.Del(header)
 			switch value := value.(type) {
-			case []any, map[string]any, nil:
+			case nil:
+				// yaegi leaves value stale if nil shares a case with other types
+				request.Header.Add(header, "null")
+			case []any, map[string]any:
 				json, err := json.Marshal(value)
 				if err == nil {
 					request.Header.Add(header, string(json))
