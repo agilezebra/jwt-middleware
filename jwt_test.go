@@ -1804,6 +1804,239 @@ func TestServeHTTP(tester *testing.T) {
 			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: yes},
 		},
 		{
+			Name:   "trusted iss naming another trusted issuer is accepted by default",
+			Expect: http.StatusOK,
+			Config: `
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://b.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer rejects trusted iss naming another trusted issuer",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://b.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer rejects trusted iss naming another trusted issuer when require restricts iss",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'
+				require:
+					iss: https://b.example.com`,
+			Claims:     `{"iss": "https://b.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "trusted iss naming its own signing issuer is accepted",
+			Expect: http.StatusOK,
+			Config: `
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://a.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "wildcard iss naming another matching issuer is accepted by default",
+			Expect: http.StatusOK,
+			Config: `
+				issuers:
+					- https://*.example.com`,
+			Claims:     `{"iss": "https://dummy.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer rejects wildcard iss naming another matching issuer",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- https://*.example.com`,
+			Claims:     `{"iss": "https://dummy.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer rejects iss naming a wildcard issuer's pattern",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				require:
+					iss: https://a.example.com`,
+			Claims:     `{"iss": "https://*.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://*.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "token without iss can use any trusted issuer's key",
+			Expect: http.StatusOK,
+			Config: `
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, excludeIss: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "token with non-string iss can use any trusted issuer's key",
+			Expect: http.StatusOK,
+			Config: `
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": 12345}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "token with untrusted iss can use any trusted issuer's key",
+			Expect: http.StatusOK,
+			Config: `
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://unknown.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "trusted iss with unknown kid falls back to secret",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://b.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			Kid:        "unknown",
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes},
+		},
+		{
+			Name:   "strictIssuer rejects token without iss signed by a trusted issuer's key",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, excludeIss: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer rejects token with non-string iss signed by a trusted issuer's key",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": 12345}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer rejects token with untrusted iss signed by a trusted issuer's key",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://unknown.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer accepts token with iss naming its own signing issuer",
+			Expect: http.StatusOK,
+			Config: `
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://a.example.com"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes, inlineJWKS: "https://a.example.com"},
+			Wait:       "1s",
+		},
+		{
+			Name:   "strictIssuer accepts token whose kid matches a fixed secret whatever its iss",
+			Expect: http.StatusOK,
+			Config: `
+				secrets:
+					fixed: kid secret
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://unknown.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			Secret:     "kid secret",
+			Kid:        "fixed",
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes},
+		},
+		{
+			Name:   "strictIssuer token with untrusted iss and unknown kid falls back to secret",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				strictIssuer: true
+				issuers:
+					- issuer: https://b.example.com
+					  jwks: '{"keys":[]}'`,
+			Claims:     `{"iss": "https://unknown.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			Kid:        "unknown",
+			HeaderName: "Authorization",
+			Actions:    map[string]string{noAddIsser: yes},
+		},
+		{
 			Name:              "malformed inline JWKS is a config error",
 			ExpectPluginError: `issuer "https://example.com/": invalid inline JWKS JSON`,
 			Config: `
@@ -2180,12 +2413,15 @@ func setup(test *Test) (http.Handler, *http.Request, *httptest.Server, error) {
 	if test.Actions[useFixedSecret] != yes {
 		addTokenToRequest(test, config, request)
 	}
-	if _, present := test.Actions[inlineJWKS]; present {
+	if issuer, present := test.Actions[inlineJWKS]; present {
 		data, err := json.Marshal(test.Keys)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		config.Issuers = append(config.Issuers, map[string]any{"issuer": server.URL, "jwks": string(data)})
+		if issuer == yes {
+			issuer = server.URL
+		}
+		config.Issuers = append(config.Issuers, map[string]any{"issuer": issuer, "jwks": string(data)})
 	}
 
 	// Create the plugin
@@ -2420,12 +2656,11 @@ func createTokenAndSaveKey(test *Test, config *Config) string {
 		jwk, kid := convertKeyToJWKWithKID(public, method.Alg())
 		test.Keys.Keys = append(test.Keys.Keys, jwk)
 		token.Header["kid"] = kid
-	} else if test.Private != "" {
-		// Using a provided private key (and coresponding public key in the test config) so just set the kid
-		if test.Kid == "" {
-			panic("Kid is required for test with Private set")
-		}
+	} else if test.Kid != "" {
+		// Using a provided private key (and corresponding public key in the test config) or a shared secret so just set the kid
 		token.Header["kid"] = test.Kid
+	} else if test.Private != "" {
+		panic("Kid is required for test with Private set")
 	}
 
 	// Sign with the private key and return the token
@@ -2731,6 +2966,163 @@ func TestGetKey(tester *testing.T) {
 	}
 }
 
+// TestGetKeyIssuerNotFound verifies that with strictIssuer set, a key ID missing from a trusted issuer's
+// keys is reported against that issuer.
+func TestGetKeyIssuerNotFound(tester *testing.T) {
+	config, err := createConfig(`
+		skipPrefetch: true
+		strictIssuer: true
+		issuers:
+			- issuer: https://b.example.com
+			  jwks: '{"keys":[]}'`)
+	if err != nil {
+		tester.Fatal(err)
+	}
+	handler, err := New(context.Background(), nil, config, "test-jwt-middleware")
+	if err != nil {
+		tester.Fatal(err)
+	}
+	plugin := handler.(*JWTPlugin)
+	token := &jwt.Token{
+		Header: map[string]any{"kid": "missing"},
+		Claims: jwt.MapClaims{"iss": "https://b.example.com"},
+	}
+
+	key, err := plugin.getKey(token)
+	if key != nil {
+		tester.Errorf("getKey() key = %v; expect nil", key)
+	}
+	if err == nil {
+		tester.Fatal("getKey() err = nil; expect error")
+	}
+	if expect := "key missing not found for issuer https://b.example.com/"; err.Error() != expect {
+		tester.Errorf("getKey() err = %q; expect %q", err.Error(), expect)
+	}
+}
+
+// TestGetKeyStrictIssuer verifies that with strictIssuer set, a token without a trusted iss claim is
+// not looked up among the keys fetched from trusted issuers, and that the error explains why.
+func TestGetKeyStrictIssuer(tester *testing.T) {
+	config, err := createConfig(`
+		skipPrefetch: true
+		strictIssuer: true
+		issuers:
+			- issuer: https://b.example.com
+			  jwks: '{"keys":[]}'`)
+	if err != nil {
+		tester.Fatal(err)
+	}
+	handler, err := New(context.Background(), nil, config, "test-jwt-middleware")
+	if err != nil {
+		tester.Fatal(err)
+	}
+	plugin := handler.(*JWTPlugin)
+
+	tests := []struct {
+		name   string
+		claims jwt.MapClaims
+		expect string
+	}{
+		{name: "no iss", claims: jwt.MapClaims{}, expect: "token has no valid iss claim"},
+		{name: "non-string iss", claims: jwt.MapClaims{"iss": 12345}, expect: "token has no valid iss claim"},
+		{name: "untrusted iss", claims: jwt.MapClaims{"iss": "https://unknown.com"}, expect: "issuer https://unknown.com/ is not valid"},
+	}
+	for _, test := range tests {
+		tester.Run(test.name, func(tester *testing.T) {
+			token := &jwt.Token{Header: map[string]any{"kid": "missing"}, Claims: test.claims}
+			key, err := plugin.getKey(token)
+			if key != nil {
+				tester.Errorf("getKey() key = %v; expect nil", key)
+			}
+			if err == nil {
+				tester.Fatal("getKey() err = nil; expect error")
+			}
+			if err.Error() != test.expect {
+				tester.Errorf("getKey() err = %q; expect %q", err.Error(), test.expect)
+			}
+		})
+	}
+}
+
+// TestGetKeyBindsTrustedIssuer verifies, with one trusted issuer's key already in the shared store, that by
+// default the key verifies a token whatever its iss, and that with strictIssuer set it only verifies a token
+// naming that issuer.
+func TestGetKeyBindsTrustedIssuer(tester *testing.T) {
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		tester.Fatal(err)
+	}
+	jwk, kid := convertKeyToJWKWithKID(&private.PublicKey, jwt.SigningMethodES256.Alg())
+	data, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
+	if err != nil {
+		tester.Fatal(err)
+	}
+
+	plugins := map[bool]*JWTPlugin{}
+	for _, strict := range []bool{false, true} {
+		config, err := createConfig(fmt.Sprintf(`
+			skipPrefetch: true
+			strictIssuer: %t
+			issuers:
+				- issuer: https://a.example.com
+				  jwks: '%s'
+				- issuer: https://b.example.com
+				  jwks: '{"keys":[]}'`, strict, data))
+		if err != nil {
+			tester.Fatal(err)
+		}
+		handler, err := New(context.Background(), nil, config, "test-jwt-middleware")
+		if err != nil {
+			tester.Fatal(err)
+		}
+		plugin := handler.(*JWTPlugin)
+		if err := plugin.store("https://a.example.com/").fetch(); err != nil {
+			tester.Fatal(err)
+		}
+		plugins[strict] = plugin
+	}
+
+	notFound := fmt.Sprintf("key %s not found for issuer https://b.example.com/", kid)
+	tests := []struct {
+		name   string
+		strict bool
+		claims jwt.MapClaims
+		expect string // the expected error, or empty if the key should be returned
+	}{
+		{name: "other trusted iss", claims: jwt.MapClaims{"iss": "https://b.example.com"}},
+		{name: "other trusted iss strict", strict: true, claims: jwt.MapClaims{"iss": "https://b.example.com"}, expect: notFound},
+		{name: "own trusted iss", claims: jwt.MapClaims{"iss": "https://a.example.com"}},
+		{name: "own trusted iss strict", strict: true, claims: jwt.MapClaims{"iss": "https://a.example.com"}},
+		{name: "no iss", claims: jwt.MapClaims{}},
+		{name: "no iss strict", strict: true, claims: jwt.MapClaims{}, expect: "token has no valid iss claim"},
+		{name: "non-string iss", claims: jwt.MapClaims{"iss": []any{"https://b.example.com"}}},
+		{name: "non-string iss strict", strict: true, claims: jwt.MapClaims{"iss": []any{"https://b.example.com"}}, expect: "token has no valid iss claim"},
+		{name: "untrusted iss", claims: jwt.MapClaims{"iss": "https://unknown.com"}},
+		{name: "untrusted iss strict", strict: true, claims: jwt.MapClaims{"iss": "https://unknown.com"}, expect: "issuer https://unknown.com/ is not valid"},
+	}
+	for _, test := range tests {
+		tester.Run(test.name, func(tester *testing.T) {
+			token := &jwt.Token{Header: map[string]any{"kid": kid}, Claims: test.claims}
+			key, err := plugins[test.strict].getKey(token)
+			if test.expect == "" {
+				if err != nil {
+					tester.Fatalf("getKey() err = %v; expect nil", err)
+				}
+				if !reflect.DeepEqual(key, &private.PublicKey) {
+					tester.Errorf("getKey() key = %v; expect the trusted issuer's key", key)
+				}
+				return
+			}
+			if key != nil {
+				tester.Errorf("getKey() key = %v; expect nil", key)
+			}
+			if err == nil || err.Error() != test.expect {
+				tester.Errorf("getKey() err = %v; expect %q", err, test.expect)
+			}
+		})
+	}
+}
+
 // TestIsValidIssuerWildcard verifies that a wildcard issuer is matched per URL
 // path segment: '*' must not cross '/', so a foreign host cannot spoof a trusted
 // issuer by embedding it in the URL path.
@@ -2931,6 +3323,11 @@ func TestIsValidIssuerPlainURL(tester *testing.T) {
 		"my issuer/":                             true,
 		"https://login.example.com/?tenant=one/": true,
 		"http://[fe80::1%25eth0]:8080/":          true,
+		// A wildcard pattern's own text is not an issuer, by exact or pattern match.
+		"https://*.example.com/":          false,
+		"https://*.example.com/realms/*/": false,
+		"*.other.org/":                    false,
+		"2abc:*/":                         false,
 		// Near misses of those exact issuers get no such exemption.
 		"other@project.example.com/":             false,
 		"https://login.example.com/?tenant=two/": false,
