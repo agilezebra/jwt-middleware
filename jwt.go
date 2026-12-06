@@ -30,6 +30,7 @@ import (
 type Config struct {
 	ValidMethods           []string          `json:"validMethods,omitempty"`
 	Issuers                []any             `json:"issuers,omitempty"`
+	StrictIssuer           bool              `json:"strictIssuer,omitempty"`
 	SkipPrefetch           bool              `json:"skipPrefetch,omitempty"`
 	DelayPrefetch          string            `json:"delayPrefetch,omitempty"`
 	RefreshKeysInterval    string            `json:"refreshKeysInterval,omitempty"`
@@ -67,6 +68,7 @@ type JWTPlugin struct {
 	clients                map[string]*http.Client // A map of clients for specific issuers that skip certificate verification
 	defaultClient          *http.Client            // A default client for fetching keys with certificate verification, optionally with custom root CAs
 	fingerprint            string                  // A digest of the TLS configuration (insecureSkipVerify and rootCAs) used to fetch keys
+	strictIssuer           bool                    // If true, fetched keys are only used for tokens whose iss is a trusted issuer
 	refreshKeysInterval    time.Duration           // The background refresh cadence this middleware requests for its issuers' shared stores
 	require                Requirement             // A map of requirements for each claim (which we treat simply as a Requirement to be validated)
 	keys                   map[string]any          // A map of key IDs to fixed public keys or shared HMAC secrets from the configuration
@@ -183,6 +185,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		fingerprint:            fingerprint(config.InsecureSkipVerify, config.RootCAs),
 		require:                NewRequirement(config.Require, "$and"),
 		keys:                   make(map[string]any, len(config.Secrets)),
+		strictIssuer:           config.StrictIssuer,
 		optional:               config.Optional,
 		unauthenticatedMethods: NewCaseInsensitiveSet(config.UnauthenticatedMethods),
 		redirectUnauthorized:   NewTemplate(config.RedirectUnauthorized),
@@ -397,9 +400,12 @@ func (plugin *JWTPlugin) removeMappedHeaders(request *http.Request) {
 }
 
 // getKey gets the key for the given key ID.
-// It checks first the plugin's configured fixed keys and then the shared key store for the token's issuer
-// If the token has no matching issuer, it checks all trusted issuers for the key ID.
-// If the key isn't present and the token's iss is valid according to the plugin's configuration, all keys for the iss are fetched and the key is looked up again.
+// It checks first the plugin's configured fixed keys and then the shared key store for the token's issuer.
+// If the token's iss is a trusted issuer, only that issuer's keys are used: if the key isn't present, the
+// issuer's keys are fetched and the key is looked up again, and a miss leaves only the fixed secret fallback.
+// If the token has no iss, a non-string iss or an iss that matches no trusted issuer, it checks the keys
+// already fetched from all trusted issuers for the key ID, unless strictIssuer is set, in which case
+// fetched keys are not used at all for such tokens and only the fixed secret fallback remains.
 func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 	err := fmt.Errorf("no secret configured")
 	if len(plugin.issuers) > 0 || len(plugin.keys) > 0 {
@@ -415,10 +421,12 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 				return key, nil
 			}
 
+			trusted := false
 			issuer, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
 			if ok {
 				issuer = canonicalizeDomain(issuer)
 				if plugin.isValidIssuer(issuer) {
+					trusted = true
 					// Scheduling here revives a retired refresh and is what gives wildcard-matched
 					// stores, which no prefetch reaches, background refresh at all
 					store := plugin.store(issuer)
@@ -435,18 +443,25 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 							return key, nil
 						}
 						logger.Log("WARN", "key %s: refreshed keys from %s and still no match", kidString, issuer)
+						err = fmt.Errorf("key %s not found for issuer %s", kidString, issuer)
 					} else {
 						log.Printf("failed to fetch keys for %s: %v", issuer, err)
 					}
 				} else {
 					err = fmt.Errorf("issuer %s is not valid", issuer)
 				}
+			} else if plugin.strictIssuer {
+				err = fmt.Errorf("token has no valid iss claim")
 			}
 
-			// Tokens without a matching iss claim can still match keys already fetched from any trusted issuer (e.g. by prefetch)
-			key = keystore.key(kidString, plugin.fingerprint, plugin.source)
-			if key != nil {
-				return key, nil
+			// A trusted iss is bound to its own issuer's keys, so a key from another trusted issuer must not verify it.
+			// Unless strictIssuer is set, tokens without a trusted iss claim can still match keys already fetched
+			// from any trusted issuer (e.g. by prefetch).
+			if !trusted && !plugin.strictIssuer {
+				key = keystore.key(kidString, plugin.fingerprint, plugin.source)
+				if key != nil {
+					return key, nil
+				}
 			}
 		}
 	}
