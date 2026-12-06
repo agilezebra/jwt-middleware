@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,9 +52,13 @@ func signingKey(tester *testing.T) (*rsa.PrivateKey, jose.JSONWebKeySet, string)
 	return private, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}}, kid
 }
 
-// signToken signs a token with the given private key and kid, bearing the given issuer.
+// signToken signs a token with the given private key and kid, bearing the given issuer (or no iss claim if empty).
 func signToken(tester *testing.T, private *rsa.PrivateKey, kid string, issuer string) string {
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": issuer})
+	claims := jwt.MapClaims{}
+	if issuer != "" {
+		claims["iss"] = issuer
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	token.Header["kid"] = kid
 	signed, err := token.SignedString(private)
 	if err != nil {
@@ -120,36 +125,45 @@ func TestKeyCacheSurvivesRebuild(tester *testing.T) {
 	}
 }
 
-// TestInlineJWKSRotationSurvivesRebuild verifies that changed inline data invalidates an issuer's warm shared store.
-func TestInlineJWKSRotationSurvivesRebuild(tester *testing.T) {
+// inlineConfig returns a plugin configuration trusting the issuer with the given keys as inline JWKS data.
+func inlineConfig(tester *testing.T, issuer string, keys jose.JSONWebKeySet) string {
+	data, err := json.Marshal(keys)
+	if err != nil {
+		tester.Fatal(err)
+	}
+	return fmt.Sprintf(`
+		issuers:
+			- issuer: %s
+			  jwks: '%s'
+		skipPrefetch: true`, issuer, data)
+}
+
+// TestInlineJWKSRotationCreatesNewStore verifies that changed inline data gives the rebuilt plugin
+// a new store, and that the rebuilt plugin does not accept the keys still cached in the old one.
+func TestInlineJWKSRotationCreatesNewStore(tester *testing.T) {
 	oldPrivate, oldKeys, oldKid := signingKey(tester)
 	newPrivate, newKeys, newKid := signingKey(tester)
 	issuer := "https://inline-rotation.example.com"
-	configText := func(keys jose.JSONWebKeySet) string {
-		data, err := json.Marshal(keys)
-		if err != nil {
-			tester.Fatal(err)
-		}
-		return fmt.Sprintf(`
-			issuers:
-				- issuer: %s
-				  jwks: '%s'
-			skipPrefetch: true`, issuer, data)
-	}
 
-	plugin := buildPlugin(tester, configText(oldKeys))
+	plugin := buildPlugin(tester, inlineConfig(tester, issuer, oldKeys))
 	oldToken := signToken(tester, oldPrivate, oldKid, issuer)
 	if code := sendRequest(tester, plugin, oldToken); code != http.StatusOK {
 		tester.Fatalf("old data: expected %d, got %d", http.StatusOK, code)
 	}
 
-	rebuilt := buildPlugin(tester, configText(newKeys))
+	rebuilt := buildPlugin(tester, inlineConfig(tester, issuer, newKeys))
+	if plugin.(*JWTPlugin).store(canonicalizeDomain(issuer)) == rebuilt.(*JWTPlugin).store(canonicalizeDomain(issuer)) {
+		tester.Fatal("rotated inline data shares the old store")
+	}
 	newToken := signToken(tester, newPrivate, newKid, issuer)
 	if code := sendRequest(tester, rebuilt, newToken); code != http.StatusOK {
 		tester.Fatalf("new data: expected %d, got %d", http.StatusOK, code)
 	}
 	if code := sendRequest(tester, rebuilt, oldToken); code != http.StatusUnauthorized {
 		tester.Fatalf("retired data: expected %d, got %d", http.StatusUnauthorized, code)
+	}
+	if code := sendRequest(tester, rebuilt, signToken(tester, oldPrivate, oldKid, "")); code != http.StatusUnauthorized {
+		tester.Fatalf("retired data without iss: expected %d, got %d", http.StatusUnauthorized, code)
 	}
 }
 
@@ -166,8 +180,8 @@ func TestInlineJWKSDoesNotParseSourceAsURL(tester *testing.T) {
 	log.SetOutput(&output)
 	tester.Cleanup(func() { log.SetOutput(previousOutput) })
 
-	localKeystore := &KeyStore{stores: make(map[string]*Store)}
-	store := localKeystore.configure("https://inline.example.com/", string(data), nil, &http.Client{})
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	store := localKeystore.store(Identity{issuer: "https://inline.example.com/", source: string(data)}, nil, &http.Client{})
 	if err := store.fetch(); err != nil {
 		tester.Fatal(err)
 	}
@@ -179,56 +193,160 @@ func TestInlineJWKSDoesNotParseSourceAsURL(tester *testing.T) {
 	}
 }
 
-// TestFetchDiscardsKeysAfterSourceCycles verifies that an in-flight fetch cannot populate a store after A -> B -> A reconfiguration.
-func TestFetchDiscardsKeysAfterSourceCycles(tester *testing.T) {
-	_, oldKeys, oldKid := signingKey(tester)
-	_, newKeys, newKid := signingKey(tester)
-	oldData, err := json.Marshal(oldKeys)
-	if err != nil {
-		tester.Fatal(err)
-	}
-	newData, err := json.Marshal(newKeys)
-	if err != nil {
-		tester.Fatal(err)
-	}
+// TestSourcesAreIsolated verifies that a middleware declaring its own JWKS source for an issuer
+// cannot make another middleware trusting the same issuer accept its keys, whichever is built first.
+func TestSourcesAreIsolated(tester *testing.T) {
+	for _, inlineFirst := range []bool{false, true} {
+		tester.Run(fmt.Sprintf("inlineFirst=%v", inlineFirst), func(tester *testing.T) {
+			discoveredPrivate, discoveredKeys, discoveredKid := signingKey(tester)
+			inlinePrivate, inlineKeys, inlineKid := signingKey(tester)
+			var fetches atomic.Int64
+			server := countingServer(discoveredKeys, &fetches)
+			defer server.Close()
 
-	requestStarted := make(chan struct{})
-	releaseResponse := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		close(requestStarted)
-		<-releaseResponse
-		fmt.Fprintln(response, string(oldData)) //nolint:errcheck
-	}))
+			discoveryConfig := fmt.Sprintf(`
+				issuers:
+					- %s
+				skipPrefetch: true`, server.URL)
+			var discovery, inline http.Handler
+			if inlineFirst {
+				inline = buildPlugin(tester, inlineConfig(tester, server.URL, inlineKeys))
+				discovery = buildPlugin(tester, discoveryConfig)
+			} else {
+				discovery = buildPlugin(tester, discoveryConfig)
+				inline = buildPlugin(tester, inlineConfig(tester, server.URL, inlineKeys))
+			}
+
+			discoveredToken := signToken(tester, discoveredPrivate, discoveredKid, server.URL)
+			inlineToken := signToken(tester, inlinePrivate, inlineKid, server.URL)
+			cases := []struct {
+				name   string
+				plugin http.Handler
+				token  string
+				status int
+			}{
+				{"discovery accepts discovered key", discovery, discoveredToken, http.StatusOK},
+				{"inline accepts inline key", inline, inlineToken, http.StatusOK},
+				{"discovery rejects inline key", discovery, inlineToken, http.StatusUnauthorized},
+				{"inline rejects discovered key", inline, discoveredToken, http.StatusUnauthorized},
+				{"discovery rejects inline key without iss", discovery, signToken(tester, inlinePrivate, inlineKid, ""), http.StatusUnauthorized},
+				{"inline rejects discovered key without iss", inline, signToken(tester, discoveredPrivate, discoveredKid, ""), http.StatusUnauthorized},
+			}
+			for _, test := range cases {
+				if code := sendRequest(tester, test.plugin, test.token); code != test.status {
+					tester.Errorf("%s: expected %d, got %d", test.name, test.status, code)
+				}
+			}
+		})
+	}
+}
+
+// TestIdenticalConfigurationsShareStore verifies that middlewares with the same issuer, source and
+// TLS configuration share one store, whatever the order of their TLS configuration lists.
+func TestIdenticalConfigurationsShareStore(tester *testing.T) {
+	issuer := "https://shared.example.com/"
+	configText := func(hosts string) string {
+		return fmt.Sprintf(`
+			issuers:
+				- %s
+			insecureSkipVerify: [%s]
+			skipPrefetch: true`, issuer, hosts)
+	}
+	first := buildPlugin(tester, configText("one.example.com, two.example.com")).(*JWTPlugin)
+	second := buildPlugin(tester, configText("two.example.com, one.example.com")).(*JWTPlugin)
+	if first.store(issuer) != second.store(issuer) {
+		tester.Fatal("identically configured middlewares have different stores")
+	}
+}
+
+// TestInsecureSkipVerifyIsIsolated verifies that one middleware skipping certificate verification for an
+// issuer's host does not cause another middleware trusting the same issuer to skip verification.
+func TestInsecureSkipVerifyIsIsolated(tester *testing.T) {
+	private, keys, kid := signingKey(tester)
+	server := httptest.NewTLSServer(http.NewServeMux())
 	defer server.Close()
+	server.Config.Handler.(*http.ServeMux).HandleFunc("/.well-known/jwks.json", func(response http.ResponseWriter, request *http.Request) {
+		payload, err := json.Marshal(keys)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Fprintln(response, string(payload)) //nolint:errcheck
+	})
+	host := hostname(server.URL)
+	token := signToken(tester, private, kid, server.URL)
 
-	localKeystore := &KeyStore{stores: make(map[string]*Store)}
-	issuer := "https://source-change.example.com/"
-	store := localKeystore.configure(issuer, server.URL, nil, &http.Client{})
-	fetchFinished := make(chan error)
-	go func() {
-		fetchFinished <- store.fetch()
-	}()
+	insecure := buildPlugin(tester, fmt.Sprintf(`
+		issuers:
+			- %s
+		insecureSkipVerify: [%s]
+		skipPrefetch: true`, server.URL, host))
+	verifying := buildPlugin(tester, fmt.Sprintf(`
+		issuers:
+			- %s
+		skipPrefetch: true`, server.URL))
 
-	<-requestStarted
-	localKeystore.configure(issuer, string(newData), nil, &http.Client{})
-	localKeystore.configure(issuer, server.URL, nil, &http.Client{})
-	close(releaseResponse)
-	if err := <-fetchFinished; err != nil {
-		tester.Fatal(err)
+	issuer := canonicalizeDomain(server.URL)
+	insecureStore := insecure.(*JWTPlugin).store(issuer)
+	verifyingStore := verifying.(*JWTPlugin).store(issuer)
+	if insecureStore == verifyingStore {
+		tester.Fatal("middlewares with different insecureSkipVerify share a store")
 	}
-	if store.warm() || store.key(oldKid) != nil {
-		tester.Fatal("fetch from an earlier source revision populated the store")
+	if insecureStore.clientFor(server.URL) == verifyingStore.clientFor(server.URL) {
+		tester.Fatal("middlewares with different insecureSkipVerify share a client")
+	}
+	if _, ok := verifyingStore.clients[host]; ok {
+		tester.Fatal("the verifying middleware's store skips verification")
 	}
 
-	localKeystore.configure(issuer, string(newData), nil, &http.Client{})
-	if err := store.fetch(); err != nil {
-		tester.Fatal(err)
+	if code := sendRequest(tester, insecure, token); code != http.StatusOK {
+		tester.Fatalf("insecure: expected %d, got %d", http.StatusOK, code)
 	}
-	if store.key(newKid) == nil {
-		tester.Fatal("replacement source did not populate the store")
+	if code := sendRequest(tester, verifying, token); code != http.StatusUnauthorized {
+		tester.Fatalf("verifying: expected %d, got %d", http.StatusUnauthorized, code)
 	}
-	if store.key(oldKid) != nil {
-		tester.Fatal("replaced source key remained in the store")
+}
+
+// TestKeyMatchesCallerIdentity verifies that the any-trusted-issuer lookup only considers stores
+// whose identity is the one the caller would itself use.
+func TestKeyMatchesCallerIdentity(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	issuer := "https://identity.example.com/"
+	store := localKeystore.store(Identity{issuer: issuer, source: "source", fingerprint: "fingerprint"}, nil, &http.Client{})
+	store.keys["kid"] = "key"
+
+	other := localKeystore.store(Identity{issuer: "https://other.example.com/", source: "source", fingerprint: "fingerprint"}, nil, &http.Client{})
+	other.keys["other"] = "other key"
+
+	// The caller trusts only the identity issuer, so the other store must never match
+	configured := func(source string, trusted bool) func(string) (string, bool) {
+		return func(candidate string) (string, bool) {
+			if candidate != issuer {
+				return "", false
+			}
+			return source, trusted
+		}
+	}
+	cases := []struct {
+		name        string
+		fingerprint string
+		configured  func(string) (string, bool)
+		expected    any
+	}{
+		{"matching identity", "fingerprint", configured("source", true), "key"},
+		{"different fingerprint", "other", configured("source", true), nil},
+		{"different source", "fingerprint", configured("other", true), nil},
+		{"untrusted issuer", "fingerprint", configured("source", false), nil},
+	}
+	for _, test := range cases {
+		if key := localKeystore.key("kid", test.fingerprint, test.configured); key != test.expected {
+			tester.Errorf("%s: expected %v, got %v", test.name, test.expected, key)
+		}
+	}
+	if key := localKeystore.key("missing", "fingerprint", configured("source", true)); key != nil {
+		tester.Errorf("missing kid: expected nil, got %v", key)
+	}
+	if key := localKeystore.key("other", "fingerprint", configured("source", true)); key != nil {
+		tester.Errorf("untrusted other issuer: expected nil, got %v", key)
 	}
 }
 
@@ -256,11 +374,12 @@ func TestRefreshSurvivesRebuilds(tester *testing.T) {
 	}
 }
 
-// storeFor returns the existing shared store for the given issuer without registering with it.
+// storeFor returns the existing shared store for the given issuer, discovered with the default TLS
+// configuration, without registering with it.
 func storeFor(tester *testing.T, issuer string) *Store {
 	keystore.lock.RLock()
 	defer keystore.lock.RUnlock()
-	store, ok := keystore.stores[canonicalizeDomain(issuer)]
+	store, ok := keystore.stores[Identity{issuer: canonicalizeDomain(issuer), fingerprint: fingerprint(nil, nil)}]
 	if !ok {
 		tester.Fatalf("no store for issuer %s", issuer)
 	}
@@ -368,6 +487,27 @@ func TestRefreshRetiresAndResurrects(tester *testing.T) {
 		tester.Fatalf("fetches continued after retirement: %d -> %d", count, grown)
 	}
 
+	// After a quiet period, the next configuration apply removes the retired store from the
+	// keystore: age the previous apply's last rebuild beyond the grace, and the retired store's
+	// registration beyond the grace before that
+	now := time.Now()
+	store.lock.Lock()
+	store.registered = now.Add(-4 * retirementGrace)
+	store.lock.Unlock()
+	keystore.lock.Lock()
+	keystore.registered = now.Add(-2 * retirementGrace)
+	keystore.lock.Unlock()
+	buildPlugin(tester, fmt.Sprintf(`
+		issuers:
+			- %s
+		skipPrefetch: true`, other.URL))
+	keystore.lock.RLock()
+	_, kept := keystore.stores[Identity{issuer: canonicalizeDomain(server.URL), fingerprint: fingerprint(nil, nil)}]
+	keystore.lock.RUnlock()
+	if kept {
+		tester.Fatal("rebuild kept a store whose refresh had retired")
+	}
+
 	// A rebuild that references the issuer again resurrects the loop
 	buildPlugin(tester, configText)
 	deadline = time.Now().Add(5 * time.Second)
@@ -377,6 +517,191 @@ func TestRefreshRetiresAndResurrects(tester *testing.T) {
 	if fetches.Load() == count {
 		tester.Fatal("refresh did not resume after the issuer was registered again")
 	}
+}
+
+// TestRebuiltRemovesOrphanedStores verifies that the first rebuild of a configuration apply removes
+// the stores left out of the previous apply, so that stores keyed by superseded sources or TLS
+// settings do not accumulate, while keeping every store the previous apply used.
+func TestRebuiltRemovesOrphanedStores(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	orphaned := Identity{issuer: "https://orphaned.example.com/"}
+	lagging := Identity{issuer: "https://lagging.example.com/"}
+	current := Identity{issuer: "https://current.example.com/"}
+	stores := map[Identity]*Store{}
+	for _, identity := range []Identity{orphaned, lagging, current} {
+		stores[identity] = localKeystore.store(identity, nil, http.DefaultClient)
+	}
+
+	// The previous apply's last rebuild happened a quiet period ago: the orphaned store missed it
+	// by more than the grace, the lagging store registered within the grace before it, and the
+	// current store with it
+	previous := time.Now().Add(-2 * retirementGrace)
+	localKeystore.registered = previous
+	ages := map[Identity]time.Time{
+		orphaned: previous.Add(-2 * retirementGrace),
+		lagging:  previous.Add(-retirementGrace / 2),
+		current:  previous,
+	}
+	for identity, registered := range ages {
+		stores[identity].registered = registered
+	}
+
+	localKeystore.rebuilt()
+
+	if !localKeystore.applied.Equal(previous) {
+		tester.Fatal("a rebuild after a quiet period did not take the previous rebuild as the previous apply")
+	}
+	if _, ok := localKeystore.stores[orphaned]; ok {
+		tester.Fatal("rebuild kept a store left out of the previous configuration apply")
+	}
+	for _, identity := range []Identity{lagging, current} {
+		if localKeystore.stores[identity] != stores[identity] {
+			tester.Fatalf("rebuild removed store %s that the previous configuration apply used", identity.issuer)
+		}
+	}
+}
+
+// TestRebuiltKeepsStoresAcrossAnApply verifies that the later rebuilds of a configuration apply
+// keep the stores of middlewares not yet rebuilt in it: traefik rebuilds middlewares one after
+// another, so comparing against the previous middleware's rebuild rather than the previous apply
+// would discard the warm caches of every middleware rebuilt after the first.
+func TestRebuiltKeepsStoresAcrossAnApply(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	identities := []Identity{
+		{issuer: "https://first.example.com/"},
+		{issuer: "https://second.example.com/"},
+		{issuer: "https://third.example.com/"},
+	}
+	stores := map[Identity]*Store{}
+	previous := time.Now().Add(-2 * retirementGrace)
+	for _, identity := range identities {
+		stores[identity] = localKeystore.store(identity, nil, http.DefaultClient)
+		stores[identity].registered = previous
+	}
+	localKeystore.registered = previous
+
+	// Rebuild each middleware in turn, as an apply after a quiet period does
+	for _, identity := range identities {
+		localKeystore.store(identity, nil, http.DefaultClient)
+		localKeystore.rebuilt()
+		for _, other := range identities {
+			if localKeystore.stores[other] != stores[other] {
+				tester.Fatalf("rebuilding %s removed store %s", identity.issuer, other.issuer)
+			}
+		}
+	}
+	if !localKeystore.applied.Equal(previous) {
+		tester.Fatal("a rebuild within an apply moved the previous apply's timestamp")
+	}
+}
+
+// TestRebuiltRemovesOrphanedStoresWithoutQuietPeriods verifies that orphaned stores are still removed
+// when configuration applies follow one another more closely than the grace, so that no rebuild is
+// ever followed by a quiet period, while stores every apply registers are kept.
+func TestRebuiltRemovesOrphanedStoresWithoutQuietPeriods(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	orphaned := Identity{issuer: "https://orphaned.example.com/"}
+	current := Identity{issuer: "https://current.example.com/"}
+	original := localKeystore.store(current, nil, http.DefaultClient)
+	localKeystore.store(orphaned, nil, http.DefaultClient)
+
+	// Simulate rebuilds every half grace, each registering only the current store, by shifting
+	// every recorded time back by half the grace before each rebuild
+	shift := func(times ...*time.Time) {
+		for _, recorded := range times {
+			*recorded = recorded.Add(-retirementGrace / 2)
+		}
+	}
+	for step := 0; ; step++ {
+		if step > 10 {
+			tester.Fatal("rebuilds closer together than the grace never removed the orphaned store")
+		}
+		shift(&localKeystore.registered, &localKeystore.applied, &localKeystore.checkpoint)
+		for _, store := range localKeystore.stores {
+			shift(&store.registered)
+		}
+		localKeystore.store(current, nil, http.DefaultClient)
+		localKeystore.rebuilt()
+		if localKeystore.stores[current] != original {
+			tester.Fatal("rebuild removed the store every apply registered")
+		}
+		if _, ok := localKeystore.stores[orphaned]; !ok {
+			break
+		}
+	}
+}
+
+// TestBuildingPluginsKeepsWarmStores verifies end to end that rebuilding several differently
+// configured middlewares after a quiet period reuses each one's warm store without refetching.
+func TestBuildingPluginsKeepsWarmStores(tester *testing.T) {
+	configs := []string{}
+	counters := []*atomic.Int64{}
+	urls := []string{}
+	for range 3 {
+		_, keys, _ := signingKey(tester)
+		fetches := &atomic.Int64{}
+		server := countingServer(keys, fetches)
+		defer server.Close()
+		counters = append(counters, fetches)
+		urls = append(urls, server.URL)
+		configs = append(configs, fmt.Sprintf(`
+			issuers:
+				- %s
+			skipPrefetch: true`, server.URL))
+	}
+	stores := []*Store{}
+	for index, config := range configs {
+		buildPlugin(tester, config)
+		store := storeFor(tester, urls[index])
+		if err := store.fetch(); err != nil {
+			tester.Fatal(err)
+		}
+		stores = append(stores, store)
+	}
+
+	// Age every registration as a quiet period would
+	past := time.Now().Add(-2 * retirementGrace)
+	for _, store := range stores {
+		store.lock.Lock()
+		store.registered = past
+		store.lock.Unlock()
+	}
+	keystore.lock.Lock()
+	keystore.registered = past
+	keystore.lock.Unlock()
+
+	for index, config := range configs {
+		buildPlugin(tester, config)
+		if store := storeFor(tester, urls[index]); store != stores[index] || !store.warm() {
+			tester.Fatalf("rebuild %d did not reuse its warm store", index)
+		}
+	}
+	for index, fetches := range counters {
+		if count := fetches.Load(); count != 1 {
+			tester.Fatalf("issuer %d: expected 1 fetch, got %d", index, count)
+		}
+	}
+}
+
+// TestKeystoreConcurrentAccess exercises store, rebuilt and key concurrently, for the race
+// detector to verify their locking.
+func TestKeystoreConcurrentAccess(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	configured := func(string) (string, bool) { return "", true }
+	var group sync.WaitGroup
+	for worker := range 8 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for iteration := range 200 {
+				identity := Identity{issuer: fmt.Sprintf("https://%d-%d.example.com/", worker, iteration%5)}
+				localKeystore.store(identity, nil, http.DefaultClient)
+				localKeystore.rebuilt()
+				localKeystore.key("kid", "", configured)
+			}
+		}()
+	}
+	group.Wait()
 }
 
 // TestQuietClusterNeverRetires verifies that retirement is driven by rebuilds, not by time:
@@ -561,5 +886,62 @@ func TestPrefetchSkipsWarmStores(tester *testing.T) {
 	time.Sleep(300 * time.Millisecond) // allow any (erroneous) prefetches from the rebuilds to happen
 	if count := fetches.Load(); count != 1 {
 		tester.Fatalf("prefetch re-fetched keys on middleware rebuild: %d fetches", count)
+	}
+}
+
+// TestReturningIssuerStartsWithFreshStore verifies that a configuration reintroducing an issuer
+// that an earlier configuration left unused discards the stale store rather than reviving it: the
+// rebuild removes orphaned stores before the plugin registers its own issuers.
+func TestReturningIssuerStartsWithFreshStore(tester *testing.T) {
+	_, keys, _ := signingKey(tester)
+	var fetches atomic.Int64
+	server := countingServer(keys, &fetches)
+	defer server.Close()
+	configText := fmt.Sprintf(`
+		issuers:
+			- %s
+		skipPrefetch: true`, server.URL)
+
+	buildPlugin(tester, configText)
+	stale := storeFor(tester, server.URL)
+	if err := stale.fetch(); err != nil {
+		tester.Fatal(err)
+	}
+
+	// The previous apply's last rebuild happened a quiet period ago, and the store missed it
+	past := time.Now().Add(-2 * retirementGrace)
+	stale.lock.Lock()
+	stale.registered = past.Add(-2 * retirementGrace)
+	stale.lock.Unlock()
+	keystore.lock.Lock()
+	keystore.registered = past
+	keystore.lock.Unlock()
+
+	buildPlugin(tester, configText)
+	if store := storeFor(tester, server.URL); store == stale || store.warm() {
+		tester.Fatal("a returning issuer revived the store an earlier configuration left unused")
+	}
+}
+
+// TestFallbackLookupKeepsStoreRegistered verifies that a key found for a token without an iss claim
+// counts as use of its store, so that a store used only that way (as a wildcard-matched store may be,
+// as no rebuild registers it) survives the next rebuild.
+func TestFallbackLookupKeepsStoreRegistered(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	identity := Identity{issuer: "https://tenant.example.com/"}
+	store := localKeystore.store(identity, nil, http.DefaultClient)
+	store.keys["kid"] = "key"
+
+	previous := time.Now().Add(-2 * retirementGrace)
+	store.registered = previous.Add(-2 * retirementGrace)
+	localKeystore.registered = previous
+
+	configured := func(string) (string, bool) { return "", true }
+	if localKeystore.key("kid", "", configured) != "key" {
+		tester.Fatal("fallback lookup did not find the cached key")
+	}
+	localKeystore.rebuilt()
+	if localKeystore.stores[identity] != store {
+		tester.Fatal("rebuild removed a store in use by tokens without an iss claim")
 	}
 }

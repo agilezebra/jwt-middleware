@@ -14,12 +14,22 @@ import (
 // It need only comfortably exceed the duration of a single dynamic configuration apply.
 const retirementGrace = time.Minute
 
+// Identity identifies a Store by everything that determines which keys it fetches: the issuer,
+// its configured JWKS source and the TLS configuration used to fetch it. Middlewares share a store
+// only when all three match, so no middleware can change the keys or certificate verification
+// that another middleware relies on.
+type Identity struct {
+	issuer      string // The issuer whose keys the store holds
+	source      string // A hard-coded JWKS endpoint or data, or empty for OpenID Connect discovery
+	fingerprint string // A digest of the TLS configuration used to fetch the keys (see fingerprint)
+}
+
 // Store is a process-wide cache of the keys fetched for a single issuer, along with the
-// configuration needed to fetch them.
+// configuration needed to fetch them. The configuration is fixed at creation, as it is part of
+// the store's Identity.
 type Store struct {
 	issuer        string                  // The issuer whose keys the store holds
 	endpoint      string                  // A hard-coded JWKS endpoint or data, or empty for OpenID Connect discovery
-	revision      uint64                  // Incremented whenever endpoint changes
 	clients       map[string]*http.Client // A map of clients for specific hosts that skip certificate verification
 	defaultClient *http.Client            // A default client for fetching keys with certificate verification
 	lock          sync.RWMutex            // Read-write lock for keys, populated, interval, registered, attempted, and deadline
@@ -34,77 +44,114 @@ type Store struct {
 // KeyStore resolves issuers to their shared key Stores.
 type KeyStore struct {
 	lock       sync.RWMutex
-	stores     map[string]*Store
+	stores     map[Identity]*Store
 	registered time.Time // When any store was last registered
+	applied    time.Time // When the previous configuration apply last rebuilt a middleware (see rebuilt)
+	checkpoint time.Time // A recent rebuild that becomes applied once it is more than the grace old (see rebuilt)
 }
 
 // keystore is the process-wide singleton through which all key fetching and caching happens.
 // traefik re-instantiates middleware plugins on every dynamic configuration change and offers
 // them no way to carry state across rebuilds other than the package scope, so this is the
 // an unavoidable global that lets keys survive the rebuilds.
-var keystore = &KeyStore{stores: make(map[string]*Store)}
+var keystore = &KeyStore{stores: make(map[Identity]*Store)}
 
-// configure registers an issuer and invalidates its cached keys if its configured JWKS source changed.
-func (keystore *KeyStore) configure(issuer string, endpoint string, clients map[string]*http.Client, defaultClient *http.Client) *Store {
-	store := keystore.store(issuer, endpoint, clients, defaultClient)
-	store.lock.Lock()
-	defer store.lock.Unlock()
-	if store.endpoint != endpoint {
-		store.endpoint = endpoint
-		store.revision++
-		store.keys = make(map[string]any)
-		store.populated = false
-	}
-	return store
-}
-
-// store returns the Store for the given issuer, creating it if absent, and registers the caller with it.
-// The first caller to reference an issuer defines how its keys are fetched; configure updates that source on rebuilds.
+// store returns the Store with the given identity, creating it if absent, and registers the caller with it.
+// The clients are only used when creating the store: callers with the same identity's fingerprint have
+// equivalent clients, so any of them may supply the store's.
 // Every call touches the store's registration: any resolution, whether a rebuild's issuer loop or
 // request traffic, is evidence the store is still wanted and keeps its scheduled refresh alive
 // (see expire). The keystore-wide rebuild timestamp is deliberately not touched here: request
 // traffic for one issuer must never age another towards retirement (see rebuilt).
-func (keystore *KeyStore) store(issuer string, endpoint string, clients map[string]*http.Client, defaultClient *http.Client) *Store {
+// The registration is touched before the keystore's lock is released, so that rebuilt can never
+// remove a store that is being returned. This takes the store's lock while holding the keystore's,
+// which is the same order as key and rebuilt.
+func (keystore *KeyStore) store(identity Identity, clients map[string]*http.Client, defaultClient *http.Client) *Store {
 	keystore.lock.Lock()
-	store, ok := keystore.stores[issuer]
+	defer keystore.lock.Unlock()
+	store, ok := keystore.stores[identity]
 	if !ok {
 		store = &Store{
-			issuer:        issuer,
-			endpoint:      endpoint,
+			issuer:        identity.issuer,
+			endpoint:      identity.source,
 			clients:       clients,
 			defaultClient: defaultClient,
 			keys:          make(map[string]any),
 			attempted:     time.Now(),
 		}
-		keystore.stores[issuer] = store
+		keystore.stores[identity] = store
 	}
-	keystore.lock.Unlock()
 
+	store.touch()
+	return store
+}
+
+// touch records that the store is still wanted (see expire and rebuilt).
+func (store *Store) touch() {
 	store.lock.Lock()
 	store.registered = time.Now()
 	store.lock.Unlock()
-
-	return store
 }
 
 // rebuilt records that a middleware instance has (re)registered its configured issuers: traefik
 // rebuilds every middleware on every dynamic configuration apply, so a store whose own
 // registration lags this timestamp by more than the grace was rebuilt without and retires
 // (see expire).
+// A configuration apply rebuilds its middlewares one after another, so a rebuild that follows the
+// previous one by more than the grace begins a new apply, and the previous rebuild was the last of
+// the previous apply. Every store the previous apply used was registered during it, so stores whose
+// registration lags its last rebuild by more than the grace were left out of it and are removed:
+// as stores are keyed by their full fetch configuration, every changed source or TLS setting would
+// otherwise leave one behind. Every rebuild within an apply compares against the same previous apply,
+// so the stores of middlewares not yet rebuilt in the current apply are kept. A removed store is
+// simply recreated if anything resolves its identity again.
+// On a busy cluster, applies may follow one another with no gap longer than the grace, so no rebuild
+// is ever recognised as the last of an apply. As an apply completes within the grace, any rebuild more
+// than the grace before the current one also belongs to a completed earlier apply, so the checkpoint
+// (a rebuild sampled at most once per grace) is taken as the previous apply once it is that old. This
+// keeps removing orphaned stores however frequent the applies are.
+// Each store's lock is taken while holding the keystore's, which is the same order as key; expire
+// never holds a store's lock while taking the keystore's.
 func (keystore *KeyStore) rebuilt() {
 	keystore.lock.Lock()
 	defer keystore.lock.Unlock()
-	keystore.registered = time.Now()
+	now := time.Now()
+	if now.Sub(keystore.registered) > retirementGrace {
+		keystore.applied = keystore.registered
+		keystore.checkpoint = now
+	} else if now.Sub(keystore.checkpoint) > retirementGrace {
+		keystore.applied = keystore.checkpoint
+		keystore.checkpoint = now
+	}
+	keystore.registered = now
+	for identity, store := range keystore.stores {
+		store.lock.RLock()
+		registered := store.registered
+		store.lock.RUnlock()
+		if keystore.applied.Sub(registered) > retirementGrace {
+			delete(keystore.stores, identity)
+		}
+	}
 }
 
-// key returns the cached key for the given key ID from any store whose issuer the caller trusts, or nil.
+// key returns the cached key for the given key ID from any store the caller would itself use, or nil.
 // Tokens are not required to carry an iss claim: a key already fetched from any trusted issuer matches by kid alone.
-func (keystore *KeyStore) key(kid string, trusted func(issuer string) bool) any {
+// A store is only considered if its identity is the one the caller would resolve for its issuer: the caller's
+// fingerprint, and the source returned by configured, which reports false for issuers the caller does not trust.
+// The matching store is registered as in use, which takes its lock while holding the keystore's, as store does.
+func (keystore *KeyStore) key(kid string, fingerprint string, configured func(issuer string) (string, bool)) any {
 	keystore.lock.RLock()
 	defer keystore.lock.RUnlock()
-	for issuer, store := range keystore.stores {
-		if trusted(issuer) {
+	for identity, store := range keystore.stores {
+		if identity.fingerprint != fingerprint {
+			continue
+		}
+		source, trusted := configured(identity.issuer)
+		if trusted && source == identity.source {
 			if key := store.key(kid); key != nil {
+				// A match is use of the store like any other resolution: without this, a wildcard-matched
+				// store serving only tokens without an iss claim would be removed by the next rebuild
+				store.touch()
 				return key
 			}
 		}
@@ -143,10 +190,7 @@ func (store *Store) clientFor(address string) *http.Client {
 // The cost is that concurrent misses for the same issuer may fetch more than once; this is a tradeoff between the
 // extra requests (more so to the issuer's server) and the cost to other requests of holding the lock across a fetch.
 func (store *Store) fetch() error {
-	store.lock.RLock()
 	source := store.endpoint
-	revision := store.revision
-	store.lock.RUnlock()
 	if source == "" {
 		configURL := store.issuer + ".well-known/openid-configuration" // issuer has trailing slash
 		config, err := FetchOpenIDConfiguration(configURL, store.clientFor(configURL))
@@ -179,10 +223,6 @@ func (store *Store) fetch() error {
 
 	store.lock.Lock()
 	defer store.lock.Unlock()
-	if store.revision != revision {
-		return nil
-	}
-
 	for kid := range store.keys {
 		if _, ok := keys[kid]; !ok {
 			logger.Log("INFO", "key:%s dropped", kid)
