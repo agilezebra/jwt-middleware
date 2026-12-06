@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -34,6 +35,8 @@ type Config struct {
 	SkipPrefetch           bool              `json:"skipPrefetch,omitempty"`
 	DelayPrefetch          string            `json:"delayPrefetch,omitempty"`
 	RefreshKeysInterval    string            `json:"refreshKeysInterval,omitempty"`
+	FetchTimeout           string            `json:"fetchTimeout,omitempty"`
+	RefetchCooldown        string            `json:"refetchCooldown,omitempty"`
 	InsecureSkipVerify     []string          `json:"insecureSkipVerify,omitempty"`
 	RootCAs                []string          `json:"rootCAs,omitempty"`
 	Secret                 string            `json:"secret,omitempty"`
@@ -68,6 +71,8 @@ type JWTPlugin struct {
 	clients                map[string]*http.Client // A map of clients for specific issuers that skip certificate verification
 	defaultClient          *http.Client            // A default client for fetching keys with certificate verification, optionally with custom root CAs
 	fingerprint            string                  // A digest of the TLS configuration (insecureSkipVerify and rootCAs) used to fetch keys
+	fetchTimeout           time.Duration           // The limit on each key-fetching request, or zero for none
+	refetchCooldown        time.Duration           // The shortest time between fetches of an issuer's keys triggered by unknown kids, or zero for none
 	strictIssuer           bool                    // If true, fetched keys only verify tokens whose iss is the issuer they were fetched from
 	refreshKeysInterval    time.Duration           // The background refresh cadence this middleware requests for its issuers' shared stores
 	require                Requirement             // A map of requirements for each claim (which we treat simply as a Requirement to be validated)
@@ -173,6 +178,22 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		return nil, err
 	}
 
+	fetchTimeout, err := parseDuration(config.FetchTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("invalid fetchTimeout: %v", err)
+	}
+	if fetchTimeout < 0 {
+		return nil, fmt.Errorf("invalid fetchTimeout: must not be negative")
+	}
+
+	refetchCooldown, err := parseDuration(config.RefetchCooldown)
+	if err != nil {
+		return nil, fmt.Errorf("invalid refetchCooldown: %v", err)
+	}
+	if refetchCooldown < 0 {
+		return nil, fmt.Errorf("invalid refetchCooldown: must not be negative")
+	}
+
 	plugin := JWTPlugin{
 		next:                   next,
 		name:                   name,
@@ -180,9 +201,11 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		secret:                 key,
 		issuers:                issuers,
 		issuerJWKS:             issuerJWKS,
-		clients:                NewClients(config.InsecureSkipVerify),
-		defaultClient:          NewDefaultClient(config.RootCAs, true),
+		clients:                NewClients(config.InsecureSkipVerify, fetchTimeout),
+		defaultClient:          NewDefaultClient(config.RootCAs, true, fetchTimeout),
 		fingerprint:            fingerprint(config.InsecureSkipVerify, config.RootCAs),
+		fetchTimeout:           fetchTimeout,
+		refetchCooldown:        refetchCooldown,
 		require:                NewRequirement(config.Require, "$and"),
 		keys:                   make(map[string]any, len(config.Secrets)),
 		strictIssuer:           config.StrictIssuer,
@@ -401,8 +424,8 @@ func (plugin *JWTPlugin) removeMappedHeaders(request *http.Request) {
 
 // getKey gets the key for the given key ID.
 // It checks first the plugin's configured fixed keys and then the shared key store for the token's issuer.
-// If the token's iss is a trusted issuer and the key isn't present, the issuer's keys are fetched and the key
-// is looked up again.
+// If the token's iss is a trusted issuer and the key isn't present, the issuer's keys are fetched, unless they
+// were fetched within the configured refetchCooldown, and the key is looked up again.
 // If the key is still not found, it checks the keys already fetched from all trusted issuers for the key ID,
 // unless strictIssuer is set, in which case fetched keys only verify tokens whose iss is the issuer they were
 // fetched from, and only the fixed secret fallback remains.
@@ -434,14 +457,18 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 						return key, nil
 					}
 
-					err = store.fetch()
+					// Look again even if the refetch was refused: a fetch, such as the prefetch, may have
+					// completed since the lookup above and started the cooldown
+					err = store.refetch(plugin.refetchCooldown)
+					key = store.key(kidString)
+					if key != nil {
+						return key, nil
+					}
 					if err == nil {
-						key = store.key(kidString)
-						if key != nil {
-							return key, nil
-						}
 						logger.Log("WARN", "key %s: refreshed keys from %s and still no match", kidString, issuer)
 						err = fmt.Errorf("key %s not found for issuer %s", kidString, issuer)
+					} else if errors.Is(err, errRefetchCooldown) {
+						logger.Log("DEBUG", "key %s: %v\n", kidString, err)
 					} else {
 						log.Printf("failed to fetch keys for %s: %v", issuer, err)
 					}
@@ -455,7 +482,7 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 			// Unless strictIssuer is set, keys already fetched from any trusted issuer (e.g. by prefetch) can verify
 			// the token, whatever its iss. This lets internal tokens signed with one issuer's key name another.
 			if !plugin.strictIssuer {
-				key = keystore.key(kidString, plugin.fingerprint, plugin.source)
+				key = keystore.key(kidString, plugin.fingerprint, plugin.fetchTimeout, plugin.source)
 				if key != nil {
 					return key, nil
 				}
@@ -472,11 +499,11 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 }
 
 // store returns the shared key store for the given issuer and the plugin's fetch configuration
-// (its JWKS source for the issuer and its TLS configuration), creating it if no plugin with the
+// (its JWKS source for the issuer, its TLS configuration and its fetch timeout), creating it if no plugin with the
 // same configuration has yet done so.
 // Every call registers the plugin with the store, keeping its background refresh alive.
 func (plugin *JWTPlugin) store(issuer string) *Store {
-	identity := Identity{issuer: issuer, source: plugin.issuerJWKS[issuer], fingerprint: plugin.fingerprint}
+	identity := Identity{issuer: issuer, source: plugin.issuerJWKS[issuer], fingerprint: plugin.fingerprint, timeout: plugin.fetchTimeout}
 	return keystore.store(identity, plugin.clients, plugin.defaultClient)
 }
 
@@ -559,23 +586,29 @@ func hostname(address string) string {
 // prefetch fetches keys for all fixed (non-wildcard) issuers in the plugin's configuration after the
 // given delay (which may be 0), skipping issuers whose shared stores are already populated
 // (a store populated by an earlier plugin instance survives traefik's middleware rebuilds).
-// The plugin's refresh cadence is scheduled after any fetch, deferred to here from plugin build
-// time so that a configured prefetch delay precedes any background fetch.
+// Each issuer is prefetched independently, so a fetch that stalls for one issuer (which a prefetch joins if it
+// is already in progress) doesn't hold up the others.
 func (plugin *JWTPlugin) prefetch(delayPrefetch time.Duration) {
 	time.Sleep(delayPrefetch)
 	for _, issuer := range plugin.issuers {
-		if strings.Contains(issuer, "*") {
-			continue
+		if !strings.Contains(issuer, "*") {
+			go plugin.prefetchIssuer(issuer)
 		}
-		store := plugin.store(issuer)
-		if !store.warm() {
-			err := store.fetch()
-			if err != nil {
-				log.Printf("failed to fetch keys for %s: %v", issuer, err)
-			}
-		}
-		store.schedule(plugin.refreshKeysInterval)
 	}
+}
+
+// prefetchIssuer fetches the issuer's keys unless its shared store is already populated, and then schedules
+// the plugin's refresh cadence, deferred to here from plugin build time so that a configured prefetch delay
+// precedes any background fetch.
+func (plugin *JWTPlugin) prefetchIssuer(issuer string) {
+	store := plugin.store(issuer)
+	if !store.warm() {
+		err := store.fetch()
+		if err != nil {
+			log.Printf("failed to fetch keys for %s: %v", issuer, err)
+		}
+	}
+	store.schedule(plugin.refreshKeysInterval)
 }
 
 // isInlineJWKS returns true if the given string is a JWKS document
@@ -674,9 +707,10 @@ func sorted(values []string) []string {
 }
 
 // NewDefaultClient returns an http.Client with the given root CAs, or a default client if no root CAs are provided.
-func NewDefaultClient(pems []string, useSystemCertPool bool) *http.Client {
+// A nonzero timeout bounds each request made with the client; zero means no timeout.
+func NewDefaultClient(pems []string, useSystemCertPool bool, timeout time.Duration) *http.Client {
 	if pems == nil {
-		return &http.Client{}
+		return &http.Client{Timeout: timeout}
 	}
 	certs, _ := x509.SystemCertPool()
 	if certs == nil || !useSystemCertPool {
@@ -693,16 +727,17 @@ func NewDefaultClient(pems []string, useSystemCertPool bool) *http.Client {
 			RootCAs: certs,
 		},
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{Transport: transport, Timeout: timeout}
 }
 
 // NewClients reads a list of domains in the InsecureSkipVerify configuration and creates a map of domains to http.Client with InsecureSkipVerify set.
-func NewClients(insecureSkipVerify []string) map[string]*http.Client {
+// A nonzero timeout bounds each request made with the clients; zero means no timeout.
+func NewClients(insecureSkipVerify []string, timeout time.Duration) map[string]*http.Client {
 	// Create a single client with InsecureSkipVerify set
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // NOSONAR - intentional, opt-in per issuer via config (see README)
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, Timeout: timeout}
 
 	// Use it for all issuers in the InsecureSkipVerify configuration
 	clients := make(map[string]*http.Client, len(insecureSkipVerify))
