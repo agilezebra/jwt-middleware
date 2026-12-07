@@ -446,34 +446,9 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 
 			issuer, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
 			if ok {
-				issuer = canonicalizeDomain(issuer)
-				if plugin.isValidIssuer(issuer) {
-					// Scheduling here revives a retired refresh and is what gives wildcard-matched
-					// stores, which no prefetch reaches, background refresh at all
-					store := plugin.store(issuer)
-					store.schedule(plugin.refreshKeysInterval)
-					key := store.key(kidString)
-					if key != nil {
-						return key, nil
-					}
-
-					// Look again even if the refetch was refused: a fetch, such as the prefetch, may have
-					// completed since the lookup above and started the cooldown
-					err = store.refetch(plugin.refetchCooldown)
-					key = store.key(kidString)
-					if key != nil {
-						return key, nil
-					}
-					if err == nil {
-						logger.Log("WARN", "key %s: refreshed keys from %s and still no match", kidString, issuer)
-						err = fmt.Errorf("key %s not found for issuer %s", kidString, issuer)
-					} else if errors.Is(err, errRefetchCooldown) {
-						logger.Log("DEBUG", "key %s: %v\n", kidString, err)
-					} else {
-						log.Printf("failed to fetch keys for %s: %v", issuer, err)
-					}
-				} else {
-					err = fmt.Errorf("issuer %s is not valid", issuer)
+				key, err = plugin.issuerKey(canonicalizeDomain(issuer), kidString)
+				if key != nil {
+					return key, nil
 				}
 			} else if plugin.strictIssuer {
 				err = fmt.Errorf("token has no valid iss claim")
@@ -496,6 +471,47 @@ func (plugin *JWTPlugin) getKey(token *jwt.Token) (any, error) {
 	}
 
 	return plugin.secret, nil
+}
+
+// issuerKey returns the key with the given key ID from the shared key store of the given issuer, or nil and the
+// reason. If the store doesn't hold the key, the issuer's keys are fetched, unless they were fetched within the
+// refetchCooldown, and the key is looked up again. If the plugin doesn't trust the issuer, it returns an error
+// and doesn't create a store.
+func (plugin *JWTPlugin) issuerKey(issuer string, kid string) (any, error) {
+	if !plugin.isValidIssuer(issuer) {
+		return nil, fmt.Errorf("issuer %s is not valid", issuer)
+	}
+
+	var err error
+	store := plugin.store(issuer)
+	key := store.key(kid)
+	if key == nil {
+		// Look again even if the refetch was refused: a fetch, such as the prefetch, may have
+		// completed since the lookup above and started the cooldown
+		err = store.refetch(plugin.refetchCooldown)
+		key = store.key(kid)
+	}
+	// Scheduling here restarts a retired refresh. It is also the only place a wildcard-matched
+	// issuer's refresh is scheduled, because the prefetch only covers exact issuers. Any caller
+	// can invent an issuer that matches a wildcard pattern, so only a store that holds keys is
+	// scheduled, as its keys show the issuer is real. Stores without keys stay idle, so
+	// KeyStore.evict can remove them.
+	if !store.empty() {
+		store.schedule(plugin.refreshKeysInterval)
+	}
+	if key != nil {
+		return key, nil
+	}
+
+	if err == nil {
+		logger.Log("WARN", "key %s: refreshed keys from %s and still no match", kid, issuer)
+		err = fmt.Errorf("key %s not found for issuer %s", kid, issuer)
+	} else if errors.Is(err, errRefetchCooldown) {
+		logger.Log("DEBUG", "key %s: %v\n", kid, err)
+	} else {
+		log.Printf("failed to fetch keys for %s: %v", issuer, err)
+	}
+	return nil, err
 }
 
 // store returns the shared key store for the given issuer and the plugin's fetch configuration
