@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -1089,6 +1090,61 @@ func TestServeHTTP(tester *testing.T) {
 			HeaderName: "Authorization",
 		},
 		{
+			Name:   "fetchTimeout",
+			Expect: http.StatusOK,
+			Config: `
+			    fetchTimeout: "5s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:              "bad fetchTimeout",
+			ExpectPluginError: `invalid fetchTimeout: time: invalid duration "s"`,
+			Config: `
+			    fetchTimeout: "s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:              "negative fetchTimeout",
+			ExpectPluginError: `invalid fetchTimeout: must not be negative`,
+			Config: `
+			    fetchTimeout: "-1s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:              "negative refetchCooldown",
+			ExpectPluginError: `invalid refetchCooldown: must not be negative`,
+			Config: `
+			    refetchCooldown: "-1s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:              "bad refetchCooldown",
+			ExpectPluginError: `invalid refetchCooldown: time: invalid duration "s"`,
+			Config: `
+			    refetchCooldown: "s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
 			Name:              "bad refreshKeysInterval",
 			ExpectPluginError: `invalid refreshKeysInterval: time: invalid duration "s"`,
 			Config: `
@@ -1201,6 +1257,21 @@ func TestServeHTTP(tester *testing.T) {
 			ExpectCounts: map[string]int{jwksCalls: 2},
 			Config: `
 			    skipPrefetch: true
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+			Actions:    map[string]string{rotateKey: yes},
+		},
+		{
+			// A rotated key is fetched once the cooldown has elapsed (see TestRefetchCooldown)
+			Name:         "key rotation within refetch cooldown",
+			Expect:       http.StatusUnauthorized,
+			ExpectCounts: map[string]int{jwksCalls: 1},
+			Config: `
+			    skipPrefetch: true
+			    refetchCooldown: "10s"
 				require:
 					aud: test`,
 			Claims:     `{"aud": "test"}`,
@@ -2121,6 +2192,15 @@ func TestServeHTTP(tester *testing.T) {
 		},
 	}
 
+	// The stores of earlier cases outlive them in the process-wide keystore, so no case may reuse an earlier
+	// case's port, and so its issuer, while the earlier store's fetch holds back refetches (in cases that set refetchCooldown):
+	// every server stays open until all the cases have run. Later tests start without these stores.
+	tester.Cleanup(func() {
+		keystore.lock.Lock()
+		defer keystore.lock.Unlock()
+		clear(keystore.stores)
+	})
+	parent := tester
 	for _, test := range tests {
 		tester.Run(test.Name, func(tester *testing.T) {
 			plugin, request, server, err := setup(&test)
@@ -2130,7 +2210,7 @@ func TestServeHTTP(tester *testing.T) {
 			if plugin == nil {
 				return
 			}
-			defer server.Close()
+			parent.Cleanup(server.Close)
 
 			// Set up response
 			response := httptest.NewRecorder()
@@ -2441,6 +2521,7 @@ func setup(test *Test) (http.Handler, *http.Request, *httptest.Server, error) {
 		test.Keys.Keys = nil                     // removing it from the server
 		addTokenToRequest(test, config, request) // adding a new key to the server and updating the token
 		lock.Unlock()
+		test.Allowed = false // only the request under test counts
 	}
 
 	return plugin, request, server, nil
@@ -2842,19 +2923,93 @@ LT12fZ0MWBjfGc90EEJ9z4/CRUWMdtlOaLnXinyrvOH+SSTJD8xfwKqH6g==
 -----END CERTIFICATE-----`,
 	}
 	tester.Run("Default", func(tester *testing.T) {
-		client := NewDefaultClient(nil, true)
+		client := NewDefaultClient(nil, true, 0)
 		if client == nil {
 			tester.Error("client is nil")
 		}
-		client = NewDefaultClient(pems, true)
+		client = NewDefaultClient(pems, true, 0)
 		if client == nil {
 			tester.Error("client is nil")
 		}
-		client = NewDefaultClient(pems, false)
+		client = NewDefaultClient(pems, false, 0)
 		if client == nil {
 			tester.Error("client is nil")
 		}
 	})
+	tester.Run("Timeout", func(tester *testing.T) {
+		for _, timeout := range []time.Duration{0, 3 * time.Second} {
+			clients := map[string]*http.Client{
+				"nil pems":         NewDefaultClient(nil, true, timeout),
+				"pems with system": NewDefaultClient(pems, true, timeout),
+				"pems only":        NewDefaultClient(pems, false, timeout),
+			}
+			for issuer, client := range NewClients([]string{"https://one.example.com", "https://two.example.com"}, timeout) {
+				clients[issuer] = client
+			}
+			for name, client := range clients {
+				if client.Timeout != timeout {
+					tester.Errorf("%s: expected timeout %v, got %v", name, timeout, client.Timeout)
+				}
+			}
+		}
+	})
+}
+
+func TestFetchTimeout(tester *testing.T) {
+	release := make(chan struct{})
+	stall := func(request *http.Request) {
+		select {
+		case <-release:
+		case <-request.Context().Done():
+		}
+	}
+	// Each server stalls at a different point: before sending headers, or part way through the body.
+	servers := map[string]*httptest.Server{
+		"headers": httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+			stall(request)
+		})),
+		"body": httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+			response.WriteHeader(http.StatusOK)
+			response.Write([]byte(`{"keys":`)) //nolint:errcheck
+			response.(http.Flusher).Flush()
+			stall(request)
+		})),
+	}
+	for _, server := range servers {
+		defer server.Close()
+	}
+	// Deferred after the servers' Close, so it runs first: Close waits for the stalled handlers to return
+	defer close(release)
+
+	client := NewDefaultClient(nil, true, 50*time.Millisecond)
+
+	fetches := map[string]func(url string) error{
+		"JWKS": func(url string) error {
+			_, err := FetchJWKS(url+"/jwks.json", client)
+			return err
+		},
+		"OpenID configuration": func(url string) error {
+			_, err := FetchOpenIDConfiguration(url+"/.well-known/openid-configuration", client)
+			return err
+		},
+	}
+	for fetchName, fetch := range fetches {
+		for serverName, server := range servers {
+			tester.Run(fetchName+" stalled in "+serverName, func(tester *testing.T) {
+				result := make(chan error, 1)
+				go func() { result <- fetch(server.URL) }()
+				select {
+				case err := <-result:
+					var timeout interface{ Timeout() bool }
+					if !errors.As(err, &timeout) || !timeout.Timeout() {
+						tester.Errorf("expected a timeout error, got %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					tester.Fatal("fetch did not time out")
+				}
+			})
+		}
+	}
 }
 
 func BenchmarkServeHTTP(benchmark *testing.B) {

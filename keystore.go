@@ -1,6 +1,8 @@
 package jwt_middleware
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"sync"
@@ -14,14 +16,16 @@ import (
 // It need only comfortably exceed the duration of a single dynamic configuration apply.
 const retirementGrace = time.Minute
 
-// Identity identifies a Store by everything that determines which keys it fetches: the issuer,
-// its configured JWKS source and the TLS configuration used to fetch it. Middlewares share a store
-// only when all three match, so no middleware can change the keys or certificate verification
-// that another middleware relies on.
+// Identity identifies a Store by everything that determines how it fetches keys: the issuer,
+// its configured JWKS source, the TLS configuration and the timeout used to fetch it. Middlewares
+// share a store only when all four match, so no middleware can change the keys, certificate
+// verification or fetch timeout that another middleware relies on. Middlewares that differ in any of
+// them never share keys: a key the issuer drops stays in each store until that store refreshes.
 type Identity struct {
-	issuer      string // The issuer whose keys the store holds
-	source      string // A hard-coded JWKS endpoint or data, or empty for OpenID Connect discovery
-	fingerprint string // A digest of the TLS configuration used to fetch the keys (see fingerprint)
+	issuer      string        // The issuer whose keys the store holds
+	source      string        // A hard-coded JWKS endpoint or data, or empty for OpenID Connect discovery
+	fingerprint string        // A digest of the TLS configuration used to fetch the keys (see fingerprint)
+	timeout     time.Duration // The limit on each fetch, or zero for none
 }
 
 // Store is a process-wide cache of the keys fetched for a single issuer, along with the
@@ -32,13 +36,22 @@ type Store struct {
 	endpoint      string                  // A hard-coded JWKS endpoint or data, or empty for OpenID Connect discovery
 	clients       map[string]*http.Client // A map of clients for specific hosts that skip certificate verification
 	defaultClient *http.Client            // A default client for fetching keys with certificate verification
-	lock          sync.RWMutex            // Read-write lock for keys, populated, interval, registered, attempted, and deadline
+	lock          sync.RWMutex            // Read-write lock for keys, populated, interval, registered, attempted, contacted, deadline, and flight
 	keys          map[string]any          // A map of key IDs to public keys
 	populated     bool                    // Whether the store has completed at least one successful fetch
 	interval      time.Duration           // The shortest refresh interval any registrant has requested, or zero when refreshing is retired or unwanted
 	registered    time.Time               // When a plugin last registered this store
 	attempted     time.Time               // When the issuer was last fetched (successfully or not); initially the store's creation
+	contacted     bool                    // Whether the issuer has been fetched at least once (successfully or not)
 	deadline      time.Time               // When the next arbitrary refresh is due, or zero when none is scheduled
+	flight        *Flight                 // The fetch in progress, or nil when none is
+}
+
+// Flight is a fetch in progress, which concurrent fetches of the same store wait for and share.
+type Flight struct {
+	done    chan struct{} // Closed when the fetch completes, after which err is set
+	err     error         // The outcome of the fetch
+	waiters int           // The number of fetches that have joined this one (guarded by the store's lock)
 }
 
 // KeyStore resolves issuers to their shared key Stores.
@@ -57,8 +70,8 @@ type KeyStore struct {
 var keystore = &KeyStore{stores: make(map[Identity]*Store)}
 
 // store returns the Store with the given identity, creating it if absent, and registers the caller with it.
-// The clients are only used when creating the store: callers with the same identity's fingerprint have
-// equivalent clients, so any of them may supply the store's.
+// The clients are only used when creating the store: callers with the same identity's fingerprint and
+// timeout have equivalent clients, so any of them may supply the store's.
 // Every call touches the store's registration: any resolution, whether a rebuild's issuer loop or
 // request traffic, is evidence the store is still wanted and keeps its scheduled refresh alive
 // (see expire). The keystore-wide rebuild timestamp is deliberately not touched here: request
@@ -137,13 +150,14 @@ func (keystore *KeyStore) rebuilt() {
 // key returns the cached key for the given key ID from any store the caller would itself use, or nil.
 // Tokens are not required to carry an iss claim: a key already fetched from any trusted issuer matches by kid alone.
 // A store is only considered if its identity is the one the caller would resolve for its issuer: the caller's
-// fingerprint, and the source returned by configured, which reports false for issuers the caller does not trust.
+// fingerprint and timeout, and the source returned by configured, which reports false for issuers the caller does
+// not trust.
 // The matching store is registered as in use, which takes its lock while holding the keystore's, as store does.
-func (keystore *KeyStore) key(kid string, fingerprint string, configured func(issuer string) (string, bool)) any {
+func (keystore *KeyStore) key(kid string, fingerprint string, timeout time.Duration, configured func(issuer string) (string, bool)) any {
 	keystore.lock.RLock()
 	defer keystore.lock.RUnlock()
 	for identity, store := range keystore.stores {
-		if identity.fingerprint != fingerprint {
+		if identity.fingerprint != fingerprint || identity.timeout != timeout {
 			continue
 		}
 		source, trusted := configured(identity.issuer)
@@ -182,14 +196,62 @@ func (store *Store) clientFor(address string) *http.Client {
 	return store.defaultClient
 }
 
-// fetch fetches the issuer's keys from its hard-coded or discovered JWKS endpoint and replaces the store's cached keys.
+// errRefetchCooldown is the error a refetch returns when it is refused because the issuer was fetched
+// within the cooldown.
+var errRefetchCooldown = errors.New("fetched too recently to refetch")
+
+// fetch fetches the issuer's keys (see download), sharing the fetch in progress if there is one:
+// concurrent misses for the same issuer wait for and share the outcome of a single fetch rather than
+// each contacting the issuer. The fetch is made without holding the store's lock, as we don't want to
+// block readers that can immediately use the available keys, given the store is shared by all
+// middlewares in the process.
+// Scheduled refreshes and prefetches call fetch and are never held back by the cooldown.
+func (store *Store) fetch() error {
+	return store.share(0)
+}
+
+// refetch fetches the issuer's keys (see fetch) for a token whose kid the store doesn't hold, unless the
+// issuer was fetched (successfully or not) less than cooldown ago, in which case it returns an error
+// wrapping errRefetchCooldown. The cooldown stops tokens bearing made-up kids, which are looked up before
+// any signature is checked, from driving unlimited requests to the issuer; zero disables it.
+// A store that has never been fetched is always fetched, whenever it was created.
+// A fetch in progress has not yet recorded its attempt, so a refetch during it joins it rather than being refused.
+func (store *Store) refetch(cooldown time.Duration) error {
+	return store.share(cooldown)
+}
+
+// share joins the fetch in progress or, unless the issuer was fetched within cooldown, starts one.
+// The cooldown is checked under the same lock as the fetch in progress, so a fetch completing
+// in between cannot let a refetch start another straight after it.
+func (store *Store) share(cooldown time.Duration) error {
+	store.lock.Lock()
+	if flight := store.flight; flight != nil {
+		flight.waiters++
+		store.lock.Unlock()
+		<-flight.done
+		return flight.err
+	}
+	if store.contacted && time.Since(store.attempted) < cooldown {
+		store.lock.Unlock()
+		return fmt.Errorf("keys for %s were %w", store.issuer, errRefetchCooldown)
+	}
+	flight := &Flight{done: make(chan struct{})}
+	store.flight = flight
+	store.lock.Unlock()
+
+	flight.err = store.download()
+
+	store.lock.Lock()
+	store.flight = nil
+	store.lock.Unlock()
+	close(flight.done)
+	return flight.err
+}
+
+// download fetches the issuer's keys from its hard-coded or discovered JWKS endpoint and replaces the store's cached keys.
 // The attempt is recorded whether it succeeds or not, so that the scheduled arbitrary refresh can wait a full
 // interval from the most recent contact with the issuer, whatever triggered it (see schedule and expire).
-// There is a design choice here: we fetch from the issuer before acquiring the write lock, as we don't want to block
-// readers that can immediately use the available keys, given the store is shared by all middlewares in the process.
-// The cost is that concurrent misses for the same issuer may fetch more than once; this is a tradeoff between the
-// extra requests (more so to the issuer's server) and the cost to other requests of holding the lock across a fetch.
-func (store *Store) fetch() error {
+func (store *Store) download() error {
 	source := store.endpoint
 	if source == "" {
 		configURL := store.issuer + ".well-known/openid-configuration" // issuer has trailing slash
@@ -217,6 +279,7 @@ func (store *Store) fetch() error {
 	if err != nil {
 		store.lock.Lock()
 		store.attempted = time.Now()
+		store.contacted = true
 		store.lock.Unlock()
 		return err
 	}
@@ -236,6 +299,7 @@ func (store *Store) fetch() error {
 	store.keys = keys
 	store.populated = true
 	store.attempted = time.Now()
+	store.contacted = true
 
 	return nil
 }

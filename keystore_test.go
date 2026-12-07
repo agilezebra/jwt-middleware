@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -259,6 +260,49 @@ func TestIdenticalConfigurationsShareStore(tester *testing.T) {
 	}
 }
 
+// TestFetchTimeoutIsIsolated verifies that middlewares with different fetch timeouts use separate
+// stores, each fetching with its own timeout, and that, as for any other difference in fetch
+// configuration, neither looks up keys in the other's store.
+func TestFetchTimeoutIsIsolated(tester *testing.T) {
+	issuer := "https://timeout.example.com/"
+	configText := func(timeout string) string {
+		return fmt.Sprintf(`
+			issuers:
+				- %s
+			insecureSkipVerify: [timeout.example.com]
+			fetchTimeout: "%s"
+			skipPrefetch: true`, issuer, timeout)
+	}
+	short := buildPlugin(tester, configText("1s")).(*JWTPlugin)
+	long := buildPlugin(tester, configText("2s")).(*JWTPlugin)
+	shortStore := short.store(issuer)
+	longStore := long.store(issuer)
+	if shortStore == longStore {
+		tester.Fatal("middlewares with different fetchTimeout share a store")
+	}
+	for _, test := range []struct {
+		store    *Store
+		expected time.Duration
+	}{{shortStore, time.Second}, {longStore, 2 * time.Second}} {
+		if timeout := test.store.defaultClient.Timeout; timeout != test.expected {
+			tester.Errorf("default client: expected timeout %v, got %v", test.expected, timeout)
+		}
+		if timeout := test.store.clientFor(issuer).Timeout; timeout != test.expected {
+			tester.Errorf("insecure client: expected timeout %v, got %v", test.expected, timeout)
+		}
+	}
+
+	shortStore.lock.Lock()
+	shortStore.keys["isolated"] = "key"
+	shortStore.lock.Unlock()
+	if key := keystore.key("isolated", long.fingerprint, long.fetchTimeout, long.source); key != nil {
+		tester.Errorf("a key fetched with another timeout matched: %v", key)
+	}
+	if key := keystore.key("isolated", short.fingerprint, short.fetchTimeout, short.source); key != "key" {
+		tester.Errorf("expected the key fetched with the same timeout to match, got %v", key)
+	}
+}
+
 // TestInsecureSkipVerifyIsIsolated verifies that one middleware skipping certificate verification for an
 // issuer's host does not cause another middleware trusting the same issuer to skip verification.
 func TestInsecureSkipVerifyIsIsolated(tester *testing.T) {
@@ -329,23 +373,25 @@ func TestKeyMatchesCallerIdentity(tester *testing.T) {
 	cases := []struct {
 		name        string
 		fingerprint string
+		timeout     time.Duration
 		configured  func(string) (string, bool)
 		expected    any
 	}{
-		{"matching identity", "fingerprint", configured("source", true), "key"},
-		{"different fingerprint", "other", configured("source", true), nil},
-		{"different source", "fingerprint", configured("other", true), nil},
-		{"untrusted issuer", "fingerprint", configured("source", false), nil},
+		{"matching identity", "fingerprint", 0, configured("source", true), "key"},
+		{"different fingerprint", "other", 0, configured("source", true), nil},
+		{"different timeout", "fingerprint", time.Second, configured("source", true), nil},
+		{"different source", "fingerprint", 0, configured("other", true), nil},
+		{"untrusted issuer", "fingerprint", 0, configured("source", false), nil},
 	}
 	for _, test := range cases {
-		if key := localKeystore.key("kid", test.fingerprint, test.configured); key != test.expected {
+		if key := localKeystore.key("kid", test.fingerprint, test.timeout, test.configured); key != test.expected {
 			tester.Errorf("%s: expected %v, got %v", test.name, test.expected, key)
 		}
 	}
-	if key := localKeystore.key("missing", "fingerprint", configured("source", true)); key != nil {
+	if key := localKeystore.key("missing", "fingerprint", 0, configured("source", true)); key != nil {
 		tester.Errorf("missing kid: expected nil, got %v", key)
 	}
-	if key := localKeystore.key("other", "fingerprint", configured("source", true)); key != nil {
+	if key := localKeystore.key("other", "fingerprint", 0, configured("source", true)); key != nil {
 		tester.Errorf("untrusted other issuer: expected nil, got %v", key)
 	}
 }
@@ -697,7 +743,7 @@ func TestKeystoreConcurrentAccess(tester *testing.T) {
 				identity := Identity{issuer: fmt.Sprintf("https://%d-%d.example.com/", worker, iteration%5)}
 				localKeystore.store(identity, nil, http.DefaultClient)
 				localKeystore.rebuilt()
-				localKeystore.key("kid", "", configured)
+				localKeystore.key("kid", "", 0, configured)
 			}
 		}()
 	}
@@ -937,11 +983,372 @@ func TestFallbackLookupKeepsStoreRegistered(tester *testing.T) {
 	localKeystore.registered = previous
 
 	configured := func(string) (string, bool) { return "", true }
-	if localKeystore.key("kid", "", configured) != "key" {
+	if localKeystore.key("kid", "", 0, configured) != "key" {
 		tester.Fatal("fallback lookup did not find the cached key")
 	}
 	localKeystore.rebuilt()
 	if localKeystore.stores[identity] != store {
 		tester.Fatal("rebuild removed a store in use by tokens without an iss claim")
+	}
+}
+
+// blockingServer runs a test server whose JWKS endpoint counts its requests, signals each arrival and
+// then blocks until released, before responding with the given status and, if it is OK, the given keys.
+func blockingServer(status int, keys jose.JSONWebKeySet, fetches *atomic.Int64, arrived chan<- struct{}, release <-chan struct{}) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		fetches.Add(1)
+		arrived <- struct{}{}
+		<-release
+		if status != http.StatusOK {
+			response.WriteHeader(status)
+			return
+		}
+		payload, err := json.Marshal(keys)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Fprintln(response, string(payload)) //nolint:errcheck
+	}))
+}
+
+// concurrentFetches makes the given number of concurrent calls of fetch (such as Store.fetch or Store.refetch)
+// on a store whose JWKS endpoint is served by blockingServer with the given status, and returns each caller's
+// error along with the number of requests the endpoint received. The server is only released once every call
+// that does not start the request has joined the fetch in progress.
+func concurrentFetches(tester *testing.T, status int, keys jose.JSONWebKeySet, count int, call func(*Store) error) (*Store, []error, int64) {
+	var fetches atomic.Int64
+	arrived := make(chan struct{}, count)
+	release := make(chan struct{})
+	server := blockingServer(status, keys, &fetches, arrived, release)
+	defer server.Close()
+	store := &Store{
+		issuer:        server.URL + "/",
+		endpoint:      server.URL + "/jwks.json",
+		defaultClient: http.DefaultClient,
+		keys:          make(map[string]any),
+	}
+
+	errs := make([]error, count)
+	var finished sync.WaitGroup
+	fetch := func(index int) {
+		defer finished.Done()
+		errs[index] = call(store)
+	}
+	finished.Add(count)
+	go fetch(0)
+	<-arrived // the first fetch is now in progress
+	for index := 1; index < count; index++ {
+		go fetch(index)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for waiters(store) < count-1 {
+		if time.Now().After(deadline) {
+			close(release)
+			tester.Fatalf("only %d of %d fetches joined the fetch in progress", waiters(store), count-1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	finished.Wait()
+	return store, errs, fetches.Load()
+}
+
+// waiters returns the number of fetches that have joined the store's fetch in progress, or zero if there is none.
+func waiters(store *Store) int {
+	store.lock.RLock()
+	defer store.lock.RUnlock()
+	if store.flight == nil {
+		return 0
+	}
+	return store.flight.waiters
+}
+
+// TestConcurrentFetchesShareOneRequest verifies that concurrent fetches of the same store make a
+// single request to the issuer and all receive its successful outcome, so that a burst of unknown
+// kids cannot multiply the requests made to the issuer.
+func TestConcurrentFetchesShareOneRequest(tester *testing.T) {
+	_, keys, kid := signingKey(tester)
+	store, errs, fetches := concurrentFetches(tester, http.StatusOK, keys, 10, (*Store).fetch)
+	if fetches != 1 {
+		tester.Fatalf("concurrent fetches made %d requests to the issuer", fetches)
+	}
+	for index, err := range errs {
+		if err != nil {
+			tester.Fatalf("fetch %d failed: %v", index, err)
+		}
+	}
+	if store.key(kid) == nil || !store.warm() {
+		tester.Fatal("the shared fetch did not populate the store")
+	}
+	store.lock.RLock()
+	defer store.lock.RUnlock()
+	if store.flight != nil {
+		tester.Fatal("the completed fetch was left in progress")
+	}
+}
+
+// TestConcurrentFetchesShareFailure verifies that fetches waiting for a fetch in progress receive
+// its error when it fails, rather than each retrying the issuer, and that a later fetch makes a new request.
+func TestConcurrentFetchesShareFailure(tester *testing.T) {
+	store, errs, fetches := concurrentFetches(tester, http.StatusInternalServerError, jose.JSONWebKeySet{}, 10, (*Store).fetch)
+	if fetches != 1 {
+		tester.Fatalf("concurrent fetches made %d requests to the issuer", fetches)
+	}
+	if errs[0] == nil {
+		tester.Fatal("the fetch succeeded despite the issuer failing")
+	}
+	for index, err := range errs {
+		if err != errs[0] {
+			tester.Fatalf("fetch %d got %v rather than the shared error %v", index, err, errs[0])
+		}
+	}
+	if store.warm() {
+		tester.Fatal("a failed fetch populated the store")
+	}
+
+	// The failed fetch is not in progress, so the next fetch contacts the issuer itself
+	if err := store.fetch(); err == nil || err == errs[0] {
+		tester.Fatalf("a fetch after the failed one did not make its own request: %v", err)
+	}
+}
+
+// TestConcurrentRefetchesShareOneRequest verifies that refetches made while a fetch is in progress join it
+// rather than being refused or making their own requests, and that a refetch once it has completed is refused
+// by the cooldown without contacting the issuer.
+func TestConcurrentRefetchesShareOneRequest(tester *testing.T) {
+	_, keys, kid := signingKey(tester)
+	store, errs, fetches := concurrentFetches(tester, http.StatusOK, keys, 10, func(store *Store) error { return store.refetch(testCooldown) })
+	if fetches != 1 {
+		tester.Fatalf("concurrent refetches made %d requests to the issuer", fetches)
+	}
+	for index, err := range errs {
+		if err != nil {
+			tester.Fatalf("refetch %d failed: %v", index, err)
+		}
+	}
+	if store.key(kid) == nil {
+		tester.Fatal("the shared refetch did not populate the store")
+	}
+	// The server has been closed, so a refetch that was not refused would fail with some other error
+	if err := store.refetch(testCooldown); !errors.Is(err, errRefetchCooldown) {
+		tester.Fatalf("a refetch after the shared one was not refused by the cooldown: %v", err)
+	}
+}
+
+// testCooldown is the refetchCooldown the tests configure; the cooldown is disabled by default.
+const testCooldown = 10 * time.Second
+
+// elapseCooldown backdates the store's last fetch attempt as though testCooldown had since elapsed.
+func elapseCooldown(store *Store) {
+	store.lock.Lock()
+	defer store.lock.Unlock()
+	store.attempted = time.Now().Add(-testCooldown)
+}
+
+// forget removes the stores for the given issuer from the process-wide keystore, discarding any that an
+// earlier test left for a server whose port the issuer's server has reused, as its fetch may still be
+// holding back refetches (see testCooldown).
+func forget(issuer string) {
+	keystore.lock.Lock()
+	defer keystore.lock.Unlock()
+	for identity := range keystore.stores {
+		if identity.issuer == canonicalizeDomain(issuer) {
+			delete(keystore.stores, identity)
+		}
+	}
+}
+
+// failingServer runs a test server that fails every request and counts those made to its jwks endpoint.
+func failingServer(fetches *atomic.Int64) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/.well-known/jwks.json" {
+			fetches.Add(1)
+		}
+		response.WriteHeader(http.StatusInternalServerError)
+	}))
+}
+
+// TestRefetch verifies that a refetch fetches a store that has never been fetched, however recently it
+// was created, refuses to fetch one fetched within the cooldown, fetches once the cooldown has elapsed,
+// and always fetches when the cooldown is zero.
+func TestRefetch(tester *testing.T) {
+	_, keys, _ := signingKey(tester)
+	var fetches atomic.Int64
+	server := countingServer(keys, &fetches)
+	defer server.Close()
+	store := &Store{
+		issuer:        server.URL + "/",
+		endpoint:      server.URL + "/.well-known/jwks.json",
+		defaultClient: http.DefaultClient,
+		keys:          make(map[string]any),
+		attempted:     time.Now(),
+	}
+
+	if err := store.refetch(testCooldown); err != nil || fetches.Load() != 1 {
+		tester.Fatalf("a refetch of a new store did not fetch: %v, %d fetches", err, fetches.Load())
+	}
+	expect := fmt.Sprintf("keys for %s/ were fetched too recently to refetch", server.URL)
+	if err := store.refetch(testCooldown); err == nil || err.Error() != expect || fetches.Load() != 1 {
+		tester.Fatalf("a refetch within the cooldown got %v after %d fetches; expect %q after 1", err, fetches.Load(), expect)
+	}
+	elapseCooldown(store)
+	if err := store.refetch(testCooldown); err != nil || fetches.Load() != 2 {
+		tester.Fatalf("a refetch after the cooldown did not fetch: %v, %d fetches", err, fetches.Load())
+	}
+	if err := store.refetch(0); err != nil || fetches.Load() != 3 {
+		tester.Fatalf("a refetch with no cooldown did not fetch: %v, %d fetches", err, fetches.Load())
+	}
+}
+
+// TestRefetchCooldown verifies that, after a fetch that succeeded or failed, a token with another unknown kid
+// for the same issuer is refused without contacting the issuer until the configured refetchCooldown has elapsed, and that
+// the next unknown kid after that fetches again, so a rotated key is picked up.
+func TestRefetchCooldown(tester *testing.T) {
+	for _, succeed := range []bool{true, false} {
+		tester.Run(fmt.Sprintf("succeed %t", succeed), func(tester *testing.T) {
+			private, keys, kid := signingKey(tester)
+			rotated, rotatedKeys, rotatedKid := signingKey(tester)
+			var fetches atomic.Int64
+			var lock sync.Mutex
+			served := keys
+			mux := http.NewServeMux()
+			mux.HandleFunc("/.well-known/jwks.json", func(response http.ResponseWriter, request *http.Request) {
+				fetches.Add(1)
+				if !succeed {
+					response.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				lock.Lock()
+				defer lock.Unlock()
+				json.NewEncoder(response).Encode(served) //nolint:errcheck
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			forget(server.URL)
+			plugin := buildPlugin(tester, fmt.Sprintf(`
+				issuers:
+					- %s
+				skipPrefetch: true
+				refetchCooldown: %s`, server.URL, testCooldown))
+
+			expect := http.StatusOK
+			if !succeed {
+				expect = http.StatusUnauthorized
+			}
+			if status := sendRequest(tester, plugin, signToken(tester, private, kid, server.URL)); status != expect || fetches.Load() != 1 {
+				tester.Fatalf("the first unknown kid got %d after %d fetches; expect %d after 1", status, fetches.Load(), expect)
+			}
+
+			lock.Lock()
+			served = rotatedKeys
+			lock.Unlock()
+			token := signToken(tester, rotated, rotatedKid, server.URL)
+			var output bytes.Buffer
+			previousOutput := log.Writer()
+			log.SetOutput(&output)
+			status := sendRequest(tester, plugin, token)
+			log.SetOutput(previousOutput)
+			if status != http.StatusUnauthorized || fetches.Load() != 1 {
+				tester.Fatalf("an unknown kid within the cooldown got %d after %d fetches; expect 401 after 1", status, fetches.Load())
+			}
+			// A refusal is expected under a flood of made-up kids, so it is not logged as a failed fetch. The log is
+			// process-wide, so it may also hold failures of other tests' refresh loops, which are ignored
+			if strings.Contains(output.String(), errRefetchCooldown.Error()) {
+				tester.Fatalf("a refetch refused by the cooldown was logged as an error: %s", output.String())
+			}
+
+			elapseCooldown(storeFor(tester, server.URL))
+			expect = http.StatusOK
+			if !succeed {
+				expect = http.StatusUnauthorized
+			}
+			if status := sendRequest(tester, plugin, token); status != expect || fetches.Load() != 2 {
+				tester.Fatalf("an unknown kid after the cooldown got %d after %d fetches; expect %d after 2", status, fetches.Load(), expect)
+			}
+		})
+	}
+}
+
+// TestCooldownSparesScheduledFetches verifies that the cooldown only holds back fetches triggered by unknown
+// kids: scheduled refreshes and prefetches still fetch within the cooldown of a miss-triggered fetch.
+func TestCooldownSparesScheduledFetches(tester *testing.T) {
+	tester.Run("refresh", func(tester *testing.T) {
+		private, keys, kid := signingKey(tester)
+		var fetches atomic.Int64
+		server := countingServer(keys, &fetches)
+		defer server.Close()
+		forget(server.URL)
+		plugin := buildPlugin(tester, fmt.Sprintf(`
+			issuers:
+				- %s
+			skipPrefetch: true
+			refetchCooldown: %s
+			refreshKeysInterval: 200ms`, server.URL, testCooldown))
+
+		if status := sendRequest(tester, plugin, signToken(tester, private, kid, server.URL)); status != http.StatusOK {
+			tester.Fatalf("the first unknown kid got %d; expect 200", status)
+		}
+		count := fetches.Load()
+		deadline := time.Now().Add(5 * time.Second)
+		for fetches.Load() == count && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if fetches.Load() == count {
+			tester.Fatal("the scheduled refresh was held back by the cooldown")
+		}
+	})
+
+	tester.Run("prefetch", func(tester *testing.T) {
+		var fetches atomic.Int64
+		server := failingServer(&fetches)
+		defer server.Close()
+		forget(server.URL)
+		configText := `
+			issuers:
+				- %s
+			skipPrefetch: %t`
+		buildPlugin(tester, fmt.Sprintf(configText, server.URL, true))
+		if err := storeFor(tester, server.URL).refetch(testCooldown); err == nil || fetches.Load() != 1 {
+			tester.Fatalf("the miss-triggered fetch got %v after %d fetches; expect an error after 1", err, fetches.Load())
+		}
+
+		// The failed fetch left the store cold, so a rebuilt middleware's prefetch fetches it again at once
+		buildPlugin(tester, fmt.Sprintf(configText, server.URL, false))
+		deadline := time.Now().Add(5 * time.Second)
+		for fetches.Load() == 1 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if fetches.Load() == 1 {
+			tester.Fatal("the prefetch was held back by the cooldown")
+		}
+	})
+}
+
+// TestStalledPrefetchDoesNotHoldUpOthers verifies that a prefetch that stalls for one issuer does not stop the
+// middleware's other issuers from being prefetched.
+func TestStalledPrefetchDoesNotHoldUpOthers(tester *testing.T) {
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		<-release
+	}))
+	defer stalled.Close()
+	defer close(release) // Deferred after Close, so it runs first: Close waits for the stalled handler to return
+	_, keys, _ := signingKey(tester)
+	var fetches atomic.Int64
+	server := countingServer(keys, &fetches)
+	defer server.Close()
+	forget(stalled.URL)
+	forget(server.URL)
+
+	buildPlugin(tester, fmt.Sprintf(`
+		issuers:
+			- %s
+			- %s`, stalled.URL, server.URL))
+	deadline := time.Now().Add(5 * time.Second)
+	for fetches.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fetches.Load() == 0 {
+		tester.Fatal("a stalled prefetch of the first issuer held up the prefetch of the second")
 	}
 }
