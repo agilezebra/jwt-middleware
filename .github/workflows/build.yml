@@ -33,8 +33,11 @@ jobs:
           go mod download
           go mod vendor
 
+      - name: Vet
+        run: go vet ./...
+
       - name: Test
-        run: go test ./... -v -coverprofile=coverage.out -json > report.json
+        run: go test ./... -race -count=1 -v -coverprofile=coverage.out -json > report.json
 
       - name: Test under yaegi
         run: go test -mod=mod -modfile=_yaegi/go.mod -overlay=_yaegi/overlay.json -count=1 -run TestServeHTTP .

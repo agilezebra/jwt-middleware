@@ -1145,14 +1145,15 @@ func elapseCooldown(store *Store) {
 	store.attempted = time.Now().Add(-testCooldown)
 }
 
-// forget removes the stores for the given issuer from the process-wide keystore, discarding any that an
-// earlier test left for a server whose port the issuer's server has reused, as its fetch may still be
-// holding back refetches (see testCooldown).
+// forget removes the stores for the given issuer, and for any issuer under it such as a server's tenants, from
+// the process-wide keystore. This discards any that an earlier test left for a server whose port the issuer's
+// server has reused, as their fetches may still be holding back refetches (see testCooldown) and tests that
+// count a server's stores would count them too.
 func forget(issuer string) {
 	keystore.lock.Lock()
 	defer keystore.lock.Unlock()
 	for identity := range keystore.stores {
-		if identity.issuer == canonicalizeDomain(issuer) {
+		if strings.HasPrefix(identity.issuer, canonicalizeDomain(issuer)) {
 			delete(keystore.stores, identity)
 		}
 	}
@@ -1350,5 +1351,289 @@ func TestStalledPrefetchDoesNotHoldUpOthers(tester *testing.T) {
 	}
 	if fetches.Load() == 0 {
 		tester.Fatal("a stalled prefetch of the first issuer held up the prefetch of the second")
+	}
+}
+
+// tenantServer runs a test server for any number of tenants. It answers every path except a JWKS with 404,
+// so OpenID Connect discovery fails and each tenant falls back to its direct JWKS URL. It counts the JWKS
+// requests and answers them with the given status and, if that is OK, the given keys.
+func tenantServer(status int, keys jose.JSONWebKeySet, fetches *atomic.Int64) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if !strings.HasSuffix(request.URL.Path, "/.well-known/jwks.json") {
+			response.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fetches.Add(1)
+		response.WriteHeader(status)
+		if status == http.StatusOK {
+			payload, err := json.Marshal(keys)
+			if err != nil {
+				panic(err)
+			}
+			response.Write(payload) //nolint:errcheck
+		}
+	}))
+}
+
+// tenantStores returns the stores in the process-wide keystore for the server's tenants.
+func tenantStores(server *httptest.Server) []*Store {
+	keystore.lock.RLock()
+	defer keystore.lock.RUnlock()
+	var stores []*Store
+	for identity, store := range keystore.stores {
+		if strings.HasPrefix(identity.issuer, server.URL+"/") {
+			stores = append(stores, store)
+		}
+	}
+	return stores
+}
+
+// tenantConfig returns a plugin configuration trusting every tenant of the server through a wildcard
+// pattern, with background refresh requested at the given interval.
+func tenantConfig(server *httptest.Server, interval string) string {
+	return fmt.Sprintf(`
+		issuers:
+			- %s/*/
+		skipPrefetch: true
+		refreshKeysInterval: %s`, server.URL, interval)
+}
+
+// TestUnverifiedWildcardIssuersAreNotRefreshed verifies that tokens naming any number of invented issuers
+// that match a wildcard pattern don't start a refresh and leave only idle stores, which the keystore can evict,
+// when the issuers' keys can't be fetched or their JWKS holds no keys.
+func TestUnverifiedWildcardIssuersAreNotRefreshed(tester *testing.T) {
+	private, keys, kid := signingKey(tester)
+	tests := []struct {
+		name   string
+		status int
+		keys   jose.JSONWebKeySet
+	}{
+		{name: "fetch failed", status: http.StatusNotFound, keys: keys},
+		{name: "fetch empty", status: http.StatusOK, keys: jose.JSONWebKeySet{Keys: []jose.JSONWebKey{}}},
+	}
+	for _, test := range tests {
+		tester.Run(test.name, func(tester *testing.T) {
+			var fetches atomic.Int64
+			server := tenantServer(test.status, test.keys, &fetches)
+			defer server.Close()
+			forget(server.URL)
+			// With a short interval, a refresh started by mistake for an unverified issuer shows up as extra fetches
+			plugin := buildPlugin(tester, tenantConfig(server, "50ms"))
+
+			for index := range 100 {
+				token := signToken(tester, private, kid, fmt.Sprintf("%s/tenant%d/", server.URL, index))
+				if code := sendRequest(tester, plugin, token); code != http.StatusUnauthorized {
+					tester.Fatalf("expected %d, got %d", http.StatusUnauthorized, code)
+				}
+			}
+			for _, store := range tenantStores(server) {
+				if !store.idle() {
+					tester.Fatalf("the store of the unverified issuer %s is not idle", store.issuer)
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
+			if count := fetches.Load(); count != 100 {
+				tester.Fatalf("expected each invented issuer to be fetched once and never refreshed, got %d fetches", count)
+			}
+		})
+	}
+}
+
+// TestVerifiedWildcardIssuerIsRetained verifies that the first token naming a real issuer that matches a
+// wildcard pattern creates exactly one store for it and schedules its refresh, that a later token reuses
+// the store without fetching, and that a token with a kid the issuer doesn't hold is refused and reported.
+func TestVerifiedWildcardIssuerIsRetained(tester *testing.T) {
+	private, keys, kid := signingKey(tester)
+	var fetches atomic.Int64
+	server := tenantServer(http.StatusOK, keys, &fetches)
+	defer server.Close()
+	forget(server.URL)
+	plugin := buildPlugin(tester, tenantConfig(server, "1h"))
+	issuer := server.URL + "/tenant/"
+	token := signToken(tester, private, kid, issuer)
+
+	if code := sendRequest(tester, plugin, token); code != http.StatusOK {
+		tester.Fatalf("first request: expected %d, got %d", http.StatusOK, code)
+	}
+	stores := tenantStores(server)
+	if len(stores) != 1 || stores[0].issuer != issuer || due(stores[0]).IsZero() || fetches.Load() != 1 {
+		tester.Fatalf("expected one scheduled store for %s after one fetch, got %d stores after %d fetches", issuer, len(stores), fetches.Load())
+	}
+
+	if code := sendRequest(tester, plugin, token); code != http.StatusOK {
+		tester.Fatalf("second request: expected %d, got %d", http.StatusOK, code)
+	}
+	if again := tenantStores(server); len(again) != 1 || again[0] != stores[0] || fetches.Load() != 1 {
+		tester.Fatalf("second request did not reuse the store: %d stores after %d fetches", len(again), fetches.Load())
+	}
+
+	// A new tenant whose JWKS lacks the token's kid still has keys, so its store is scheduled, but the token is refused
+	other := server.URL + "/other/"
+	handler := plugin.(*JWTPlugin)
+	_, err := handler.getKey(&jwt.Token{Header: map[string]any{"kid": "missing"}, Claims: jwt.MapClaims{"iss": other}})
+	if expect := "key missing not found for issuer " + other; err == nil || err.Error() != expect {
+		tester.Fatalf("getKey() err = %v; expect %q", err, expect)
+	}
+	stores = tenantStores(server)
+	if len(stores) != 2 || due(stores[0]).IsZero() || due(stores[1]).IsZero() {
+		tester.Fatalf("expected the second real tenant to have a scheduled store, got %d stores", len(stores))
+	}
+}
+
+// TestIdleStoresAreEvicted verifies that, once the keystore holds evictionThreshold stores, creating another evicts
+// an idle one, so that invented issuers cannot grow the keystore without bound, and that stores which hold keys,
+// have a refresh scheduled or have a fetch in progress are never evicted, even when no idle store is left.
+func TestIdleStoresAreEvicted(tester *testing.T) {
+	localKeystore := &KeyStore{stores: make(map[Identity]*Store)}
+	populated := Identity{issuer: "https://populated.example.com/"}
+	scheduled := Identity{issuer: "https://scheduled.example.com/"}
+	fetching := Identity{issuer: "https://fetching.example.com/"}
+	localKeystore.store(populated, nil, http.DefaultClient).keys["kid"] = "key"
+	localKeystore.store(scheduled, nil, http.DefaultClient).deadline = time.Now().Add(time.Hour)
+	localKeystore.store(fetching, nil, http.DefaultClient).flight = &Flight{}
+
+	var latest Identity
+	for index := range evictionThreshold + 10 {
+		latest = Identity{issuer: fmt.Sprintf("https://tenant%d.example.com/", index)}
+		localKeystore.store(latest, nil, http.DefaultClient)
+	}
+	if count := len(localKeystore.stores); count != evictionThreshold {
+		tester.Fatalf("expected %d stores, got %d", evictionThreshold, count)
+	}
+	for _, identity := range []Identity{populated, scheduled, fetching, latest} {
+		if _, ok := localKeystore.stores[identity]; !ok {
+			tester.Fatalf("the store for %s was evicted", identity.issuer)
+		}
+	}
+
+	// With no idle store left, nothing is evicted and the keystore grows past the threshold
+	for _, store := range localKeystore.stores {
+		store.keys["kid"] = "key"
+	}
+	localKeystore.store(Identity{issuer: "https://another.example.com/"}, nil, http.DefaultClient)
+	if count := len(localKeystore.stores); count != evictionThreshold+1 {
+		tester.Fatalf("expected %d stores when none is idle, got %d", evictionThreshold+1, count)
+	}
+}
+
+// TestUnverifiedWildcardIssuerHonoursCooldown verifies that repeated tokens naming the same wildcard-matched
+// issuer whose keys cannot be fetched are held back by the refetchCooldown, and that its store stays idle.
+func TestUnverifiedWildcardIssuerHonoursCooldown(tester *testing.T) {
+	private, keys, kid := signingKey(tester)
+	var fetches atomic.Int64
+	server := tenantServer(http.StatusNotFound, keys, &fetches)
+	defer server.Close()
+	forget(server.URL)
+	plugin := buildPlugin(tester, tenantConfig(server, "50ms")+`
+		refetchCooldown: 10s`)
+	token := signToken(tester, private, kid, server.URL+"/tenant/")
+
+	for range 3 {
+		if code := sendRequest(tester, plugin, token); code != http.StatusUnauthorized {
+			tester.Fatalf("expected %d, got %d", http.StatusUnauthorized, code)
+		}
+	}
+	if stores := tenantStores(server); len(stores) != 1 || !stores[0].idle() {
+		tester.Fatalf("expected one idle store for the unverified issuer, got %d stores", len(stores))
+	}
+	time.Sleep(300 * time.Millisecond)
+	if count := fetches.Load(); count != 1 {
+		tester.Fatalf("expected the cooldown to hold back refetches and no refresh, got %d fetches", count)
+	}
+}
+
+// TestConcurrentWildcardRequestsShareFetch verifies that concurrent first requests naming the same
+// wildcard-matched issuer share a single store and a single fetch of its keys, and that its refresh is then scheduled.
+func TestConcurrentWildcardRequestsShareFetch(tester *testing.T) {
+	private, keys, kid := signingKey(tester)
+	const count = 5
+	var fetches atomic.Int64
+	arrived := make(chan struct{}, count)
+	release := make(chan struct{})
+	inner := tenantServer(http.StatusOK, keys, &fetches)
+	defer inner.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if strings.HasSuffix(request.URL.Path, "/.well-known/jwks.json") {
+			arrived <- struct{}{}
+			<-release
+		}
+		inner.Config.Handler.ServeHTTP(response, request)
+	}))
+	defer server.Close()
+	forget(server.URL)
+	plugin := buildPlugin(tester, tenantConfig(server, "1h"))
+	token := signToken(tester, private, kid, server.URL+"/tenant/")
+
+	codes := make([]int, count)
+	var finished sync.WaitGroup
+	send := func(index int) {
+		defer finished.Done()
+		codes[index] = sendRequest(tester, plugin, token)
+	}
+	finished.Add(count)
+	go send(0)
+	<-arrived // the first fetch is now in progress
+	stores := tenantStores(server)
+	if len(stores) != 1 {
+		close(release)
+		tester.Fatalf("expected one store while the first fetch is in progress, got %d", len(stores))
+	}
+	store := stores[0]
+	for index := 1; index < count; index++ {
+		go send(index)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for waiters(store) < count-1 {
+		if time.Now().After(deadline) {
+			close(release)
+			tester.Fatalf("only %d of %d requests joined the fetch in progress", waiters(store), count-1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	finished.Wait()
+
+	for index, code := range codes {
+		if code != http.StatusOK {
+			tester.Fatalf("request %d: expected %d, got %d", index, http.StatusOK, code)
+		}
+	}
+	stores = tenantStores(server)
+	if len(stores) != 1 || stores[0] != store || due(store).IsZero() || fetches.Load() != 1 {
+		tester.Fatalf("expected one scheduled store after one fetch, got %d stores after %d fetches", len(stores), fetches.Load())
+	}
+}
+
+// TestRetiredWildcardStoreIsRevived verifies that a request naming a wildcard-matched issuer whose store's
+// refresh has retired restarts that refresh. Requests are the only way to restart it, because configuration
+// rebuilds only register the stores of exact issuers.
+func TestRetiredWildcardStoreIsRevived(tester *testing.T) {
+	private, keys, kid := signingKey(tester)
+	var fetches atomic.Int64
+	server := tenantServer(http.StatusOK, keys, &fetches)
+	defer server.Close()
+	forget(server.URL)
+	plugin := buildPlugin(tester, tenantConfig(server, "1h"))
+	token := signToken(tester, private, kid, server.URL+"/tenant/")
+	if code := sendRequest(tester, plugin, token); code != http.StatusOK {
+		tester.Fatalf("first request: expected %d, got %d", http.StatusOK, code)
+	}
+	stores := tenantStores(server)
+	if len(stores) != 1 {
+		tester.Fatalf("expected one store, got %d", len(stores))
+	}
+
+	// Retire the refresh as expire does, leaving the store and its keys in place
+	store := stores[0]
+	store.lock.Lock()
+	store.interval = 0
+	store.deadline = time.Time{}
+	store.lock.Unlock()
+
+	if code := sendRequest(tester, plugin, token); code != http.StatusOK {
+		tester.Fatalf("second request: expected %d, got %d", http.StatusOK, code)
+	}
+	if !refreshing(store) || due(store).IsZero() {
+		tester.Fatal("a request for the retired wildcard-matched store did not restart its refresh")
 	}
 }

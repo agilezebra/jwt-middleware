@@ -16,6 +16,10 @@ import (
 // It need only comfortably exceed the duration of a single dynamic configuration apply.
 const retirementGrace = time.Minute
 
+// evictionThreshold is the number of stores at which creating a new store first evicts an idle one
+// (see evict). It is not a limit on the stores in use: only idle stores are ever evicted
+const evictionThreshold = 1024
+
 // Identity identifies a Store by everything that determines how it fetches keys: the issuer,
 // its configured JWKS source, the TLS configuration and the timeout used to fetch it. Middlewares
 // share a store only when all four match, so no middleware can change the keys, certificate
@@ -79,11 +83,18 @@ var keystore = &KeyStore{stores: make(map[Identity]*Store)}
 // The registration is touched before the keystore's lock is released, so that rebuilt can never
 // remove a store that is being returned. This takes the store's lock while holding the keystore's,
 // which is the same order as key and rebuilt.
+// Any caller can invent an issuer that matches a wildcard pattern. Each invented issuer gets a store like any
+// other, so concurrent requests for it share one fetch and its failed fetches are subject to the refetch cooldown.
+// Requests only schedule a refresh for a store that holds keys (see JWTPlugin.issuerKey), so these stores stay
+// idle and evict keeps their number bounded.
 func (keystore *KeyStore) store(identity Identity, clients map[string]*http.Client, defaultClient *http.Client) *Store {
 	keystore.lock.Lock()
 	defer keystore.lock.Unlock()
 	store, ok := keystore.stores[identity]
 	if !ok {
+		if len(keystore.stores) >= evictionThreshold {
+			keystore.evict()
+		}
 		store = &Store{
 			issuer:        identity.issuer,
 			endpoint:      identity.source,
@@ -97,6 +108,26 @@ func (keystore *KeyStore) store(identity Identity, clients map[string]*http.Clie
 
 	store.touch()
 	return store
+}
+
+// evict removes one idle store, chosen arbitrarily, if there is one. An idle store holds only the time of its
+// last fetch, so removing it only cuts short its issuer's refetch cooldown. The store is recreated if anything
+// resolves its identity again.
+// The caller must hold keystore.lock.
+func (keystore *KeyStore) evict() {
+	for identity, store := range keystore.stores {
+		if store.idle() {
+			delete(keystore.stores, identity)
+			return
+		}
+	}
+}
+
+// idle returns true if the store holds no keys, has no refresh scheduled and has no fetch in progress.
+func (store *Store) idle() bool {
+	store.lock.RLock()
+	defer store.lock.RUnlock()
+	return len(store.keys) == 0 && store.deadline.IsZero() && store.flight == nil
 }
 
 // touch records that the store is still wanted (see expire and rebuilt).
@@ -178,6 +209,13 @@ func (store *Store) key(kid string) any {
 	store.lock.RLock()
 	defer store.lock.RUnlock()
 	return store.keys[kid]
+}
+
+// empty returns true if the store holds no keys.
+func (store *Store) empty() bool {
+	store.lock.RLock()
+	defer store.lock.RUnlock()
+	return len(store.keys) == 0
 }
 
 // warm returns true if the store already holds the result of a successful fetch.
