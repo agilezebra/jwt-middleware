@@ -568,6 +568,629 @@ func TestServeHTTP(tester *testing.T) {
 			HeaderName: "Authorization",
 		},
 		{
+			Name:   "wildcardClaims true explicitly",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: true
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": "*.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim value",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": "*.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim value logged",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				logUnauthorized: info
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": "*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard list claim",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": ["*.example.com", "other.example.com"]}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false exact list claim",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": ["*.example.com", "customer.example.com"]}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim name",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					role: admin`,
+			Claims:     `{"*": "admin"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims true wildcard claim name",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					role: admin`,
+			Claims:     `{"*": "admin"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard nested claim name",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					authority:
+						"test.example.com": "user"`,
+			Claims: `{
+				"authority": {
+					"*.example.com": "user"
+				}
+			}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard object key for string requirement",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					authority: "test.example.com"`,
+			Claims: `{
+				"authority": {
+					"*": ["user", "admin"]
+				}
+			}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false exact object key for string requirement",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					authority: "test.example.com"`,
+			Claims: `{
+				"authority": {
+					"*": "guest",
+					"test.example.com": ["user", "admin"]
+				}
+			}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false literal pattern characters",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					group: "team[a]?*"
+					scope:
+						"read[x]?*": "all"`,
+			Claims: `{
+				"group": "team[a]?*",
+				"scope": {
+					"read[x]?*": "all"
+				}
+			}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims true literal pattern characters are misinterpreted",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					group: "team[a]?*"`,
+			Claims:     `{"group": "team[a]?*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false template requirement with wildcard claim",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					authority: "{{.Domain}}"`,
+			Claims:      `{"authority": "*.example.com"}`,
+			Method:      jwt.SigningMethodHS256,
+			HeaderName:  "Authorization",
+			Environment: map[string]string{"Domain": "app.example.com"},
+		},
+		{
+			Name:   "wildcardClaims false template requirement with exact claim",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					authority: "{{.Domain}}"`,
+			Claims:      `{"authority": "app.example.com"}`,
+			Method:      jwt.SigningMethodHS256,
+			HeaderName:  "Authorization",
+			Environment: map[string]string{"Domain": "app.example.com"},
+		},
+		{
+			Name:   "$wildcard claim value",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$wildcard: customer.example.com
+					email: boss@example.com`,
+			Claims:     `{"aud": "*.example.com", "email": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard leaves other claims literal",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$wildcard: customer.example.com
+					email: boss@example.com`,
+			Claims:     `{"aud": "*.example.com", "email": "*@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard claim name",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$wildcard: customer.example.com
+					email: boss@example.com`,
+			Claims:     `{"a*": "customer.example.com", "email": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard leaves other claim names literal",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$wildcard: customer.example.com
+					email: boss@example.com`,
+			Claims:     `{"aud": "customer.example.com", "e*": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal claim value",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: customer.example.com
+					email:
+						$literal: boss@example.com`,
+			Claims:     `{"aud": "*.example.com", "email": "*@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal leaves other claims wildcard",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: customer.example.com
+					email:
+						$literal: boss@example.com`,
+			Claims:     `{"aud": "*.example.com", "email": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal claim name",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: customer.example.com
+					email:
+						$literal: boss@example.com`,
+			Claims:     `{"aud": "customer.example.com", "e*": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal leaves other claim names wildcard",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: customer.example.com
+					email:
+						$literal: boss@example.com`,
+			Claims:     `{"a*": "customer.example.com", "email": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard single value in list",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						- $wildcard: customer.example.com
+						- other.example.com`,
+			Claims:     `{"aud": "*.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard single value in list leaves others literal",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						- $wildcard: customer.example.com
+						- other.example.com`,
+			Claims:     `{"aud": "other.*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard list of values",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$wildcard:
+							- customer.example.com
+							- other.example.com`,
+			Claims:     `{"aud": "other.*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard template requirement",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$wildcard: "{{.Host}}"`,
+			Claims:     `{"aud": "*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal nested map",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					authority:
+						$literal:
+							app.example.com: admin`,
+			Claims:     `{"authority": {"*.example.com": "admin"}}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard nested map",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					authority:
+						$wildcard:
+							app.example.com: admin`,
+			Claims:     `{"authority": {"*.example.com": "a*"}}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal within $wildcard",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$wildcard:
+						aud: customer.example.com
+						email:
+							$literal: boss@example.com`,
+			Claims:     `{"aud": "*.example.com", "email": "*@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$wildcard around whole requirement",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$wildcard:
+						aud: customer.example.com
+						email:
+							$literal: boss@example.com`,
+			Claims:     `{"a*": "*.example.com", "email": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal within $and keeps all values required",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					roles:
+						$and:
+							$literal: [admin, other]`,
+			Claims:     `{"roles": ["admin"]}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "$literal within $and accepts all values",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					roles:
+						$and:
+							$literal: [admin, other]`,
+			Claims:     `{"roles": ["admin", "other"]}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "innermost operator on a claim decides a literal claim name",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					email:
+						$wildcard:
+							$literal: boss@example.com`,
+			Claims:     `{"e*": "boss@example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "innermost operator on a claim decides a wildcard claim name",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						$literal:
+							$wildcard: customer.example.com`,
+			Claims:     `{"a*": "customer.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim with $or",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$or:
+						- aud: customer.example.com
+						- role: admin`,
+			Claims:     `{"aud": "*.example.com", "role": "*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false exact claim with $or",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$or:
+						- aud: customer.example.com
+						- role: admin`,
+			Claims:     `{"aud": "*.example.com", "role": "admin"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim with $and",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$and:
+						- aud: customer.example.com
+						- role: admin`,
+			Claims:     `{"aud": "customer.example.com", "role": "*"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false exact claims with $and",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$and:
+						- aud: customer.example.com
+						- role: admin`,
+			Claims:     `{"aud": "customer.example.com", "role": "admin"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim with list requirement",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						- customer.example.com
+						- other.example.com`,
+			Claims:     `{"aud": "*.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false exact claim with list requirement",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					aud:
+						- customer.example.com
+						- other.example.com`,
+			Claims:     `{"aud": "other.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false wildcard claim with nested operators",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$or:
+						- aud:
+							$and: ["customer.example.com", "other.example.com"]
+						- role: admin`,
+			Claims:     `{"aud": ["*.example.com", "other.example.com"]}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcardClaims false exact claims with nested operators",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				wildcardClaims: false
+				require:
+					$or:
+						- aud:
+							$and: ["customer.example.com", "other.example.com"]
+						- role: admin`,
+			Claims:     `{"aud": ["customer.example.com", "other.example.com"]}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcard claim value with many wildcards",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": "*c*u*s*t*omer.example.com"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcard claim name with many wildcards",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					role: admin`,
+			Claims:     `{"*r*o*l*e*": "admin"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcard claim with unterminated set",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: customer.example.com`,
+			Claims:     `{"aud": "[é"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "wildcard claim against long template requirement",
+			Expect: http.StatusForbidden,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: "{{.Audience}}"`,
+			Claims:      `{"aud": ["*a*a*a*ab", "*a*a*a*ab", "*a*a*a*ab"]}`,
+			Method:      jwt.SigningMethodHS256,
+			HeaderName:  "Authorization",
+			Environment: map[string]string{"Audience": strings.Repeat("a", 2000)},
+		},
+		{
 			Name:   "SigningMethodHS256",
 			Expect: http.StatusOK,
 			Config: `
@@ -2299,6 +2922,25 @@ func expectDisallow(test *Test) bool {
 	}
 
 	return false
+}
+
+// TestConfigZeroValuesSurviveJSON checks that an explicit zero value for an option whose default is not
+// its zero value is kept when the Config is serialized to JSON and loaded back over the defaults.
+func TestConfigZeroValuesSurviveJSON(tester *testing.T) {
+	payload, err := json.Marshal(Config{})
+	if err != nil {
+		tester.Fatal(err)
+	}
+	result := CreateConfig()
+	err = json.Unmarshal(payload, result)
+	if err != nil {
+		tester.Fatal(err)
+	}
+	// validMethods is the exception: nil would turn off the algorithm check, so it keeps its default
+	expected := Config{ValidMethods: CreateConfig().ValidMethods}
+	if !reflect.DeepEqual(*result, expected) {
+		tester.Fatalf("zero values were replaced by defaults: %s gave %+v", payload, *result)
+	}
 }
 
 // createConfig creates a configuration from a YAML string using the same method traefik uses

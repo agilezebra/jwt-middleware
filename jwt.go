@@ -28,6 +28,11 @@ import (
 )
 
 // Config is the configuration for the plugin.
+// A field may only be tagged omitempty if its default in CreateConfig is its zero value. Otherwise
+// an explicit zero value (wildcardClaims: false, for example) would be dropped when the Config is
+// serialized, and loading the result over the defaults would silently restore the default.
+// validMethods is the exception: a nil list would turn off the algorithm check, so it is omitted
+// to keep the default.
 type Config struct {
 	ValidMethods           []string          `json:"validMethods,omitempty"`
 	Issuers                []any             `json:"issuers,omitempty"`
@@ -43,17 +48,18 @@ type Config struct {
 	Secrets                map[string]string `json:"secrets,omitempty"`
 	SecretBase64Encoded    bool              `json:"secretBase64Encoded,omitempty"`
 	Require                map[string]any    `json:"require,omitempty"`
+	WildcardClaims         bool              `json:"wildcardClaims"`
 	Optional               bool              `json:"optional,omitempty"`
 	UnauthenticatedMethods []string          `json:"unauthenticatedMethods,omitempty"`
 	RedirectUnauthorized   string            `json:"redirectUnauthorized,omitempty"`
 	RedirectForbidden      string            `json:"redirectForbidden,omitempty"`
-	CookieName             string            `json:"cookieName,omitempty"`
-	HeaderName             string            `json:"headerName,omitempty"`
+	CookieName             string            `json:"cookieName"`
+	HeaderName             string            `json:"headerName"`
 	ParameterName          string            `json:"parameterName,omitempty"`
 	HeaderMap              map[string]string `json:"headerMap,omitempty"`
 	RemoveMissingHeaders   bool              `json:"removeMissingHeaders,omitempty"`
-	ForwardToken           bool              `json:"forwardToken,omitempty"`
-	Freshness              int64             `json:"freshness,omitempty"`
+	ForwardToken           bool              `json:"forwardToken"`
+	Freshness              int64             `json:"freshness"`
 	LogUnauthorized        string            `json:"logUnauthorized,omitempty"`
 }
 
@@ -99,11 +105,12 @@ type TemplateVariables map[string]string
 // CreateConfig creates the default plugin configuration.
 func CreateConfig() *Config {
 	return &Config{
-		ValidMethods: []string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "HS256", "HS384", "HS512", "EdDSA"},
-		CookieName:   "Authorization",
-		HeaderName:   "Authorization",
-		ForwardToken: true,
-		Freshness:    3600,
+		ValidMethods:   []string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "HS256", "HS384", "HS512", "EdDSA"},
+		WildcardClaims: true,
+		CookieName:     "Authorization",
+		HeaderName:     "Authorization",
+		ForwardToken:   true,
+		Freshness:      3600,
 	}
 }
 
@@ -206,7 +213,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		fingerprint:            fingerprint(config.InsecureSkipVerify, config.RootCAs),
 		fetchTimeout:           fetchTimeout,
 		refetchCooldown:        refetchCooldown,
-		require:                NewRequirement(config.Require, "$and"),
+		require:                NewRequirement(config.Require, andOperator, config.WildcardClaims),
 		keys:                   make(map[string]any, len(config.Secrets)),
 		strictIssuer:           config.StrictIssuer,
 		optional:               config.Optional,

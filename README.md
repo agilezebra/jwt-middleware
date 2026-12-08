@@ -25,7 +25,7 @@ experimental:
   plugins:
     jwt:
       moduleName: github.com/agilezebra/jwt-middleware
-      version: v1.6.0
+      version: v1.9.0
 ```
 
 1b. or with command-line options:
@@ -34,7 +34,7 @@ experimental:
 command:
   ...
   - "--experimental.plugins.jwt.modulename=github.com/agilezebra/jwt-middleware"
-  - "--experimental.plugins.jwt.version=v1.6.0"
+  - "--experimental.plugins.jwt.version=v1.9.0"
 ```
 
 ### Configure
@@ -125,7 +125,8 @@ Name | Description
 `refreshKeysInterval` | Arbitrarily refresh an issuer's keys in the background whenever they have not been fetched for any other reason within the given duration. Refresh runs once per key cache, which is shared between middlewares with the same fetch configuration: if several such middlewares configure different intervals, the shortest wins. Refresh for a cache stops (after a grace period) once no middleware in the current dynamic configuration uses it, and resumes if a later configuration uses it again. A configuration change discards any cache that the previous configuration did not use; if a later change needs it again, its keys are fetched again. A wildcard issuer's cache is only used by requests, so it is discarded by the second configuration change after its last request.
 `fetchTimeout` | Limit each OpenID configuration and JWKS fetch from `issuers` to the given duration (expressed in `time.ParseDuration` format - e.g. "500ms", "10s"). A fetch that takes longer fails as if the issuer were unreachable. By default there is no limit, so an issuer that never responds holds up the request that triggered the fetch, and any other fetch of the same issuer's keys made with the same configuration, indefinitely. We recommend setting it if you use `issuers`. Must not be negative.
 `refetchCooldown` | The shortest time between fetches of an issuer's keys triggered by an unknown `kid` (expressed in `time.ParseDuration` format - e.g. "10s"). Within that time of the last fetch, successful or not, a token with an unknown `kid` is rejected without contacting the issuer, which stops tokens with made-up `kid`s from flooding the issuer with requests. A key rotated in during the cooldown is picked up once it has passed, or by a scheduled refresh. Scheduled refreshes (`refreshKeysInterval`) and the prefetch are never held back. By default there is no cooldown, for backward compatibility. Must not be negative. If you use `issuers` and are concerned about denial-of-service attacks, we recommend enabling it with a value such as "10s".
-`require` | A map of zero or more claims that must all be present and match against one or more values. If no claims are specified in `require`, all tokens that are validly signed by the trusted issuers or secrets will pass. If more than one claim is specified, each is required (i.e. an AND relationship exists for all the specified claims). For each claim, multiple values may be specified and the claim will be valid if any matches (i.e. a default OR relationship exists for required values within a claim). It is possible to specify alternate logic using `$and` and `$or` operators (see Claim Matching examples below). fnmatch-style wildcards are optionally supported for claims in issued JWTs. If you do not wish to support wildcard claims, do not put such wildcards into the JWTs that you issue. See below for examples and the variables available with template interpolation.
+`require` | A map of zero or more claims that must all be present and match against one or more values. If no claims are specified in `require`, all tokens that are validly signed by the trusted issuers or secrets will pass. If more than one claim is specified, each is required (i.e. an AND relationship exists for all the specified claims). For each claim, multiple values may be specified and the claim will be valid if any matches (i.e. a default OR relationship exists for required values within a claim). It is possible to specify alternate logic using `$and` and `$or` operators (see Claim Matching examples below). By default, fnmatch-style wildcards are supported for claims in issued JWTs: the names and values of the token's claims are treated as patterns (see `wildcardClaims` below to turn this off, and the `$wildcard` and `$literal` operators in [Wildcard Claim](#wildcard-claim) to choose per claim). We recommend turning this off and enabling wildcards per claim (see [Recommended Secure Configuration](#recommended-secure-configuration)). See below for examples and the variables available with template interpolation.
+`wildcardClaims` | Boolean indicating whether the names and values of the claims in a presented token are treated as fnmatch-style patterns when they are checked against `require`. Default: `true`. When `true`, a token whose `aud` is `*.example.com` satisfies `require: {aud: customer.example.com}`, and `[`, `?` and `\` in a claim are also read as pattern syntax. Set this to `false` whenever a required claim can contain user-chosen text (an email address, username, display name or tenant name, for example): otherwise a user who can get `*@example.com` into their own `email` claim satisfies `require: {email: boss@example.com}`. When `false`, claim names and values only match a requirement that is the identical string. The `$wildcard` and `$literal` operators in `require` override the default setting on a per-requirement basis (see [Wildcard Claim](#wildcard-claim)). This option does not affect wildcards in `issuers`.
 `headerMap` | A map in the form of header -> claim. Headers will be added (or overwritten if already present) to the forwarded HTTP request from the claim values in the token. If the claim is not present (and `removeMissingHeaders` is not set - see below) no action for that value is taken (and any provided header will be passed through unchanged). It's essential to set `removeMissingHeaders` if any of these headers are treated in a security related context to prevent headers being spoofed if the token cannot always be relied upon to contain the expected claim.
 `removeMissingHeaders` | When set to `true`, remove any headers provided in the request that are named in the `headerMap` but are not present in the token as claims. This may be an important security consideration for some uses of headers if your JWT provider cannot be relied upon to provide an expected claim in all situations. Default: `false`.
 `cookieName` | Name of the cookie to retrieve the token from if present. Default: `Authorization`. If token retrieval from cookies must be disabled for some reason, set to an empty string. If `forwardToken` is `false`, the cookie will be removed before forwarding to the backend.
@@ -141,6 +142,43 @@ Name | Description
 `rootCAs` | One or more additional root certificate authorities, each expressed either inline in PEM format, or as a path to a file, to be combined with the system cert pool when verifying server certificates.
 `logUnauthorized` | Log level (`DEBUG`, `INFO`, `WARN` or `ERROR`, case-insensitive) at which to log the details of each claim requirement that a token fails to satisfy (i.e. the required and presented values). Default: unset, meaning no such logging. Useful when diagnosing 403 responses.
 `validMethods` | A list of signing algorithms that the plugin will accept. Default: `["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "HS256", "HS384", "HS512", "EdDSA"]`. This option can be used to explicitly disable undesirable algorithms, such as removing all HMAC algorithms (`HS256`, `HS384`, `HS512`) when only asymmetric signatures should be accepted from trusted issuers. See [Algorithm Confusion Protection](#algorithm-confusion-protection) below for security considerations.
+
+### Recommended Secure Configuration
+
+Several options that tighten security are off by default. Their defaults are set to the original behaviour so that upgrading the plugin doesn't break an existing deployment. We recommend that new deployments turn all of them on, and that existing deployments do so once they have checked that nothing relies on the older behaviour.
+
+Example secure configuration:
+
+```yaml
+http:
+  middlewares:
+    secure-api:
+      plugin:
+        jwt:
+          issuers:
+            - https://auth.example.com
+          strictIssuer: true
+          fetchTimeout: 10s
+          refetchCooldown: 10s
+          validMethods:
+            - RS256
+          wildcardClaims: false
+          require:
+            aud:
+              $wildcard: test.example.com
+          headerMap:
+            X-User-Email: email
+          removeMissingHeaders: true
+```
+
+Option | Default | Recommended | Why
+------ | ------- | ----------- | ---
+`wildcardClaims` | `true` | `false` | By default, the names and values of every claim in a token are read as fnmatch-style patterns. That is only safe for claims whose content the user cannot influence. If a claim you require can contain user-chosen text (an email address, username, display name, etc), a user who gets `*@example.com` into their own `email` claim satisfies `require: {email: boss@example.com}`. Turn wildcards off globally and turn them back on with `$wildcard` only for the individual claims that need them and that the user cannot control, such as `aud` (see [Wildcard Claim](#wildcard-claim)). A claim added to `require` later is then matched literally unless you decide otherwise.
+`strictIssuer` | `false` | `true` | By default, a key fetched from any trusted issuer can verify a token whatever its `iss`, so with several `issuers` one issuer can sign tokens that name another, and a `require.iss` rule doesn't tell you who signed the token. With `strictIssuer`, a fetched key only verifies tokens that name the issuer it was fetched from. Leave it off only if you depend on one key signing tokens for several issuers.
+`fetchTimeout` | no limit | `10s` | Without a limit, an issuer that never responds holds up the request that triggered the fetch, and every other fetch of that issuer's keys, until resolved.
+`refetchCooldown` | no cooldown | `10s` | Without a cooldown, every token with an unknown `kid` triggers a key fetch, so someone could flood your issuer with requests through the middleware by sending tokens with made-up `kid`s.
+`validMethods` | all supported algorithms | only the algorithms your issuers sign with | Accepting only the algorithms you expect reduces the attack surface. In particular, if you only verify tokens with public keys, leave out the HMAC algorithms (`HS256`, `HS384`, `HS512`) as defense in depth against [algorithm confusion](#algorithm-confusion-protection).
+`removeMissingHeaders` | `false` | `true` if you use `headerMap` in sensitive scenarios | By default, a header named in `headerMap` is passed through as the client sent it when the token lacks the corresponding claim, so a client can spoof it. Turn this on whenever a backend trusts those headers.
 
 ### Template Interpolation
 
@@ -219,8 +257,10 @@ require:
 #### Wildcard Claim
 
 ```yaml
+wildcardClaims: false
 require:
-  aud: "customer.example.com"
+  aud:
+    $wildcard: "customer.example.com"
 ```
 
 ```json
@@ -231,7 +271,32 @@ require:
 
 ```
 
-Note that the wildcard claim is granted to the _user_ in their JWT, not asked for in the requirements. I.e. you are granting a key that can open multiple locks rather than creating a lock that accepts multiple keys. If you don't want to support these optional wildcards, do not issue such JWTs.
+Note that the wildcard claim is granted to the _user_ in their JWT, not asked for in the requirements. I.e. you are granting a key that can open multiple locks rather than creating a lock that accepts multiple keys. The same applies to claim names: a claim named `*` in the token satisfies a required claim that the token doesn't otherwise have.
+
+This is the recommended way to use wildcard claims: set `wildcardClaims: false`, so that claims only match a requirement that is the identical string, and wrap only the requirements that need patterns in `$wildcard`. Only do that for claims whose content the user cannot control, such as `aud`. Never do it for a claim that can contain user-chosen text, such as an email address or username; otherwise a user who can put a pattern into their own claim can match values that aren't theirs.
+
+`$wildcard` applies to everything it wraps: a single value, a list of values, a template or a nested map. Other claims keep the global setting:
+
+```yaml
+wildcardClaims: false
+require:
+  aud:
+    $wildcard: "customer.example.com"
+  email: "boss@example.com"
+```
+
+Here a token's `aud` of `*.example.com` is accepted, but its `email` must be exactly `boss@example.com`.
+
+For backward compatibility, `wildcardClaims` defaults to `true`, which treats every claim in the token as a pattern. A deployment that keeps the default can use `$literal` to do the reverse and turn wildcards off for individual claims, although anything not wrapped stays open to patterns:
+
+```yaml
+require:
+  aud: "customer.example.com"
+  email:
+    $literal: "boss@example.com"
+```
+
+An operator applied directly to a claim, as above, also decides whether a wildcard claim name in the token can stand in for that claim when it is absent. An operator deeper in the requirement (inside a list or a `$and`/`$or`, for example) only affects the values it wraps, and the claim's name follows the surrounding setting. The operators can be nested, and the innermost one wins.
 
 #### Custom Nested Claims
 
