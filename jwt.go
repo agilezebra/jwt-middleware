@@ -37,6 +37,8 @@ type Config struct {
 	ValidMethods           []string          `json:"validMethods,omitempty"`
 	Issuers                []any             `json:"issuers,omitempty"`
 	StrictIssuer           bool              `json:"strictIssuer,omitempty"`
+	RequireExpiry          bool              `json:"requireExpiry,omitempty"`
+	Leeway                 string            `json:"leeway,omitempty"`
 	SkipPrefetch           bool              `json:"skipPrefetch,omitempty"`
 	DelayPrefetch          string            `json:"delayPrefetch,omitempty"`
 	RefreshKeysInterval    string            `json:"refreshKeysInterval,omitempty"`
@@ -201,10 +203,26 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		return nil, fmt.Errorf("invalid refetchCooldown: must not be negative")
 	}
 
+	leeway, err := parseDuration(config.Leeway)
+	if err != nil {
+		return nil, fmt.Errorf("invalid leeway: %v", err)
+	}
+	if leeway < 0 {
+		return nil, fmt.Errorf("invalid leeway: must not be negative")
+	}
+
+	options := []jwt.ParserOption{jwt.WithValidMethods(config.ValidMethods), jwt.WithJSONNumber()}
+	if config.RequireExpiry {
+		options = append(options, jwt.WithExpirationRequired())
+	}
+	if leeway != 0 {
+		options = append(options, jwt.WithLeeway(leeway))
+	}
+
 	plugin := JWTPlugin{
 		next:                   next,
 		name:                   name,
-		parser:                 jwt.NewParser(jwt.WithValidMethods(config.ValidMethods), jwt.WithJSONNumber()),
+		parser:                 jwt.NewParser(options...),
 		secret:                 key,
 		issuers:                issuers,
 		issuerJWKS:             issuerJWKS,

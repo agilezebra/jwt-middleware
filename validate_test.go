@@ -35,7 +35,7 @@ func TestNewRequirementUnknownOperator(tester *testing.T) {
 
 func TestValidatorMap(tester *testing.T) {
 	variables := TemplateVariables{"authority": "test.example.com"}
-	requirementMap := RequirementMap{claims: map[string]ClaimRequirement{"role": {requirement: ValueRequirement{value: "user"}}}}
+	requirementMap := RequirementMap{"role": {requirement: ValueRequirement{value: "user"}}}
 
 	result := requirementMap.Validate(false, &variables)
 	if result.Error() != "value must be map[string]any; got bool" {

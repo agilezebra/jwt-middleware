@@ -25,7 +25,7 @@ experimental:
   plugins:
     jwt:
       moduleName: github.com/agilezebra/jwt-middleware
-      version: v1.9.0
+      version: v1.10.0
 ```
 
 1b. or with command-line options:
@@ -34,7 +34,7 @@ experimental:
 command:
   ...
   - "--experimental.plugins.jwt.modulename=github.com/agilezebra/jwt-middleware"
-  - "--experimental.plugins.jwt.version=v1.9.0"
+  - "--experimental.plugins.jwt.version=v1.10.0"
 ```
 
 ### Configure
@@ -127,6 +127,8 @@ Name | Description
 `refetchCooldown` | The shortest time between fetches of an issuer's keys triggered by an unknown `kid` (expressed in `time.ParseDuration` format - e.g. "10s"). Within that time of the last fetch, successful or not, a token with an unknown `kid` is rejected without contacting the issuer, which stops tokens with made-up `kid`s from flooding the issuer with requests. A key rotated in during the cooldown is picked up once it has passed, or by a scheduled refresh. Scheduled refreshes (`refreshKeysInterval`) and the prefetch are never held back. By default there is no cooldown, for backward compatibility. Must not be negative. If you use `issuers` and are concerned about denial-of-service attacks, we recommend enabling it with a value such as "10s".
 `require` | A map of zero or more claims that must all be present and match against one or more values. If no claims are specified in `require`, all tokens that are validly signed by the trusted issuers or secrets will pass. If more than one claim is specified, each is required (i.e. an AND relationship exists for all the specified claims). For each claim, multiple values may be specified and the claim will be valid if any matches (i.e. a default OR relationship exists for required values within a claim). It is possible to specify alternate logic using `$and` and `$or` operators (see Claim Matching examples below). By default, fnmatch-style wildcards are supported for claims in issued JWTs: the names and values of the token's claims are treated as patterns (see `wildcardClaims` below to turn this off, and the `$wildcard` and `$literal` operators in [Wildcard Claim](#wildcard-claim) to choose per claim). We recommend turning this off and enabling wildcards per claim (see [Recommended Secure Configuration](#recommended-secure-configuration)). See below for examples and the variables available with template interpolation.
 `wildcardClaims` | Boolean indicating whether the names and values of the claims in a presented token are treated as fnmatch-style patterns when they are checked against `require`. Default: `true`. When `true`, a token whose `aud` is `*.example.com` satisfies `require: {aud: customer.example.com}`, and `[`, `?` and `\` in a claim are also read as pattern syntax. Set this to `false` whenever a required claim can contain user-chosen text (an email address, username, display name or tenant name, for example): otherwise a user who can get `*@example.com` into their own `email` claim satisfies `require: {email: boss@example.com}`. When `false`, claim names and values only match a requirement that is the identical string. The `$wildcard` and `$literal` operators in `require` override the default setting on a per-requirement basis (see [Wildcard Claim](#wildcard-claim)). This option does not affect wildcards in `issuers`.
+`requireExpiry` | Boolean indicating whether a token must carry an `exp` claim. Default: `false`. A token with an `exp` in the past is always rejected, but by default a token with no `exp` at all is accepted and so never expires. When `true`, a token without `exp` is rejected with a 401.
+`leeway` | Clock skew to tolerate when checking a token's `exp` and `nbf` claims (expressed in `time.ParseDuration` format - e.g. "30s"). A token is accepted for up to this long after its `exp` and from this long before its `nbf`, which allows for the issuer's clock and traefik's clock being slightly apart. Default: none, so both claims are checked against the exact current time. Must not be negative. A value that can't be parsed stops the middleware from loading. Keep it small: it extends the life of every token by the same amount.
 `headerMap` | A map in the form of header -> claim. Headers will be added (or overwritten if already present) to the forwarded HTTP request from the claim values in the token. If the claim is not present (and `removeMissingHeaders` is not set - see below) no action for that value is taken (and any provided header will be passed through unchanged). It's essential to set `removeMissingHeaders` if any of these headers are treated in a security related context to prevent headers being spoofed if the token cannot always be relied upon to contain the expected claim.
 `removeMissingHeaders` | When set to `true`, remove any headers provided in the request that are named in the `headerMap` but are not present in the token as claims. This may be an important security consideration for some uses of headers if your JWT provider cannot be relied upon to provide an expected claim in all situations. Default: `false`.
 `cookieName` | Name of the cookie to retrieve the token from if present. Default: `Authorization`. If token retrieval from cookies must be disabled for some reason, set to an empty string. If `forwardToken` is `false`, the cookie will be removed before forwarding to the backend.
