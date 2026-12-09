@@ -26,9 +26,7 @@ type Requirement interface {
 }
 
 // RequirementMap is a map of claim names to requirements.
-type RequirementMap struct {
-	claims map[string]ClaimRequirement
-}
+type RequirementMap map[string]ClaimRequirement
 
 // ClaimRequirement is the requirement for one claim of a RequirementMap.
 type ClaimRequirement struct {
@@ -89,13 +87,13 @@ func NewRequirement(value any, group string, wildcards bool) Requirement {
 			}
 		}
 
-		claims := make(map[string]ClaimRequirement, len(value))
+		claims := make(RequirementMap, len(value))
 		for claim, value := range value {
 			// A $wildcard or $literal applied directly to the claim also decides how its name is matched
 			value, wildcards := override(value, wildcards)
 			claims[claim] = ClaimRequirement{requirement: NewRequirement(value, orOperator, wildcards), wildcards: wildcards}
 		}
-		return RequirementMap{claims: claims}
+		return claims
 	case string:
 		if strings.Contains(value, "{{") && strings.Contains(value, "}}") {
 			return TemplateRequirement{
@@ -139,7 +137,7 @@ func (requirement RequirementMap) Validate(value any, variables *TemplateVariabl
 	}
 
 outer:
-	for claim, required := range requirement.claims {
+	for claim, required := range requirement {
 		value, ok := claims[claim]
 		if ok {
 			// Claim is present, simply validate it
@@ -343,17 +341,10 @@ func setMatch(pattern string, character rune) (string, bool) {
 	matched := false
 	for !matched && len(pattern) > 1 && pattern[0] != ']' {
 		var first rune
-		var ok bool
-		first, pattern, ok = setMember(pattern, 1)
-		if !ok {
-			return "", false
-		}
+		first, pattern = setMember(pattern)
 		if len(pattern) > 1 && pattern[0] == '-' && pattern[1] != ']' {
 			var last rune
-			last, pattern, ok = setMember(pattern[1:], 0)
-			if !ok {
-				return "", false
-			}
+			last, pattern = setMember(pattern[1:])
 			matched = first <= character && character <= last
 		} else {
 			matched = first == character
@@ -374,17 +365,14 @@ func setMatch(pattern string, character rune) (string, bool) {
 }
 
 // setMember reads one character of a "[...]" set from the start of pattern, taking the character after a "\" literally.
-// It returns the character and the pattern that follows it. It fails if a "\" is followed by no more than
-// spare bytes of pattern, as the set then cannot be complete.
-func setMember(pattern string, spare int) (rune, string, bool) {
+// It returns the character and the pattern that follows it. A "\" that ends the pattern leaves nothing to follow,
+// so the set is then found to be unterminated.
+func setMember(pattern string) (rune, string) {
 	member, size := utf8.DecodeRuneInString(pattern)
 	pattern = pattern[size:]
 	if member == '\\' {
-		if len(pattern) <= spare {
-			return 0, "", false
-		}
 		member, size = utf8.DecodeRuneInString(pattern)
 		pattern = pattern[size:]
 	}
-	return member, pattern, true
+	return member, pattern
 }

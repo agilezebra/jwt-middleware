@@ -190,6 +190,140 @@ func TestServeHTTP(tester *testing.T) {
 			HeaderName: "Authorization",
 		},
 		{
+			Name:        "requireExpiry with no exp",
+			Expect:      http.StatusUnauthorized,
+			ExpectError: "token has invalid claims: token is missing required claim: exp claim is required",
+			Config: `
+				secret: fixed secret
+				requireExpiry: true
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:        "requireExpiry and leeway with no exp",
+			Expect:      http.StatusUnauthorized,
+			ExpectError: "token has invalid claims: token is missing required claim: exp claim is required",
+			Config: `
+				secret: fixed secret
+				requireExpiry: true
+				leeway: 30s
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "requireExpiry and leeway with exp inside leeway",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				requireExpiry: true
+				leeway: 30s
+				require:
+					aud: test`,
+			ClaimsMap:  jwt.MapClaims{"aud": "test", "exp": time.Now().Add(-10 * time.Second).Unix()},
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "requireExpiry with past exp",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				secret: fixed secret
+				requireExpiry: true
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test", "exp": 1692043084}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "requireExpiry with future exp",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				requireExpiry: true
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test", "exp": 4102444800}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "requireExpiry default with no exp",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "leeway with exp inside leeway",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				leeway: 30s
+				require:
+					aud: test`,
+			ClaimsMap:  jwt.MapClaims{"aud": "test", "exp": time.Now().Add(-10 * time.Second).Unix()},
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "leeway with exp outside leeway",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				secret: fixed secret
+				leeway: 30s
+				require:
+					aud: test`,
+			ClaimsMap:  jwt.MapClaims{"aud": "test", "exp": time.Now().Add(-60 * time.Second).Unix()},
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "leeway with nbf inside leeway",
+			Expect: http.StatusOK,
+			Config: `
+				secret: fixed secret
+				leeway: 30s
+				require:
+					aud: test`,
+			ClaimsMap:  jwt.MapClaims{"aud": "test", "nbf": time.Now().Add(10 * time.Second).Unix()},
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "leeway with nbf outside leeway",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				secret: fixed secret
+				leeway: 30s
+				require:
+					aud: test`,
+			ClaimsMap:  jwt.MapClaims{"aud": "test", "nbf": time.Now().Add(60 * time.Second).Unix()},
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:   "no leeway with future nbf",
+			Expect: http.StatusUnauthorized,
+			Config: `
+				secret: fixed secret
+				require:
+					aud: test`,
+			ClaimsMap:  jwt.MapClaims{"aud": "test", "nbf": time.Now().Add(10 * time.Second).Unix()},
+			Method:     jwt.SigningMethodHS256,
+			HeaderName: "Authorization",
+		},
+		{
 			Name:   "invalid claim",
 			Expect: http.StatusForbidden,
 			Config: `
@@ -1724,10 +1858,32 @@ func TestServeHTTP(tester *testing.T) {
 			HeaderName: "Authorization",
 		},
 		{
+			Name:              "bad leeway",
+			ExpectPluginError: `invalid leeway: time: invalid duration "s"`,
+			Config: `
+			    leeway: "s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
 			Name:              "bad fetchTimeout",
 			ExpectPluginError: `invalid fetchTimeout: time: invalid duration "s"`,
 			Config: `
 			    fetchTimeout: "s"
+				require:
+					aud: test`,
+			Claims:     `{"aud": "test"}`,
+			Method:     jwt.SigningMethodRS256,
+			HeaderName: "Authorization",
+		},
+		{
+			Name:              "negative leeway",
+			ExpectPluginError: `invalid leeway: must not be negative`,
+			Config: `
+			    leeway: "-30s"
 				require:
 					aud: test`,
 			Claims:     `{"aud": "test"}`,
